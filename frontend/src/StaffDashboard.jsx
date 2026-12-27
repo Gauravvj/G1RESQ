@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchReport,
   listReports,
@@ -6,19 +6,45 @@ import {
   overrideTriage,
   setStoredToken,
 } from "./api";
+import { onLiveEvent } from "./live";
 
-const URGENCY_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
+// Reports without an urgency yet rank just below "high": they could be serious.
+const URGENCY_RANK = { critical: 0, high: 1, medium: 3, low: 4 };
+const UNASSESSED_RANK = 2;
+
+const HINT_TEXT = {
+  "hint:says_resolved": "Text says it is resolved",
+  "hint:says_nobody_hurt": "Text says nobody is hurt",
+  "hint:says_minor": "Text says it is minor",
+  "injection:command_to_model": "Contains commands aimed at the AI",
+  "nonsense:looks_like_test_or_joke": "May be a test or joke",
+  "nonsense:minimal_input": "Almost no information",
+};
+
+function formFrom(rep) {
+  return {
+    urgency: rep.urgency || "",
+    incident_type: rep.incident_type || "",
+    status: rep.status === "pending_ai" ? "" : rep.status,
+    needs_human_review: Boolean(rep.needs_human_review),
+    override_notes: rep.override_notes || "",
+  };
+}
+
+function changedFields(form, base) {
+  return Object.fromEntries(Object.entries(form).filter(([k, v]) => v !== base[k]));
+}
 
 function sortReports(items) {
   return [...items].sort((a, b) => {
-    const ra = a.urgency in URGENCY_RANK ? URGENCY_RANK[a.urgency] : 4;
-    const rb = b.urgency in URGENCY_RANK ? URGENCY_RANK[b.urgency] : 4;
+    const ra = a.urgency in URGENCY_RANK ? URGENCY_RANK[a.urgency] : UNASSESSED_RANK;
+    const rb = b.urgency in URGENCY_RANK ? URGENCY_RANK[b.urgency] : UNASSESSED_RANK;
     if (ra !== rb) return ra - rb;
     return (b.created_at || "").localeCompare(a.created_at || "");
   });
 }
 
-export default function StaffDashboard({ user, onUserChange, wsEvent }) {
+export default function StaffDashboard({ user, onUserChange, wsStatus }) {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -29,13 +55,11 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
 
   const [selectedId, setSelectedId] = useState(null);
   const [selectedDetail, setSelectedDetail] = useState(null);
-  const [form, setForm] = useState({
-    urgency: "high",
-    incident_type: "other",
-    status: "triaged",
-    needs_human_review: false,
-    override_notes: "",
-  });
+  const [base, setBase] = useState(formFrom({}));   // what the server has
+  const [form, setForm] = useState(formFrom({}));   // what staff are editing
+  const selectedRef = useRef(null);
+  const editRef = useRef({ form, base });
+  editRef.current = { form, base };
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState("");
 
@@ -54,64 +78,74 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
       const data = await listReports();
       setReports(sortReports(data));
     } catch (err) {
+      if (err.status === 401) {
+        setStoredToken("");
+        onUserChange(null);
+        setLoginError("Your session has ended. Please sign in again.");
+      }
       setError(err.message);
     } finally {
       setLoading(false);
     }
   }
 
+  // Load now, and again after every reconnect to catch missed updates
   useEffect(() => {
     loadQueue();
-  }, [isStaff]);
+  }, [isStaff, wsStatus === "connected"]);
 
-  // Apply live WebSocket updates
+  function showDetail(detail) {
+    if (selectedRef.current !== detail.id) return;   // staff moved on to another report
+    const edits = changedFields(editRef.current.form, editRef.current.base);
+    const next = formFrom(detail);
+    setSelectedDetail(detail);
+    setBase(next);
+    setForm({ ...next, ...edits });   // never discard what someone is typing
+  }
+
   useEffect(() => {
-    if (!isStaff || !wsEvent?.data?.id) return;
-    const incoming = wsEvent.data;
-    setReports((prev) => {
-      const idx = prev.findIndex((r) => r.id === incoming.id);
-      const next =
-        idx === -1
-          ? [incoming, ...prev]
-          : prev.map((r) => (r.id === incoming.id ? incoming : r));
-      return sortReports(next);
+    if (!isStaff) return;
+    return onLiveEvent((msg) => {
+      if (msg.event !== "report.created" && msg.event !== "report.updated") return;
+      const incoming = msg.data;
+      setReports((prev) => sortReports([incoming, ...prev.filter((r) => r.id !== incoming.id)]));
+      if (selectedRef.current === incoming.id) {
+        fetchReport(incoming.id).then(showDetail).catch(() => {});
+      }
     });
-    if (selectedId === incoming.id) {
-      fetchReport(incoming.id).then(setSelectedDetail).catch(() => {});
-    }
-  }, [wsEvent, isStaff]);
+  }, [isStaff]);
 
   async function handleSelect(rep) {
     setSelectedId(rep.id);
+    selectedRef.current = rep.id;
     setSaveMsg("");
-    setForm({
-      urgency: rep.urgency || "high",
-      incident_type: rep.incident_type || "other",
-      status: rep.status || "triaged",
-      needs_human_review: Boolean(rep.needs_human_review),
-      override_notes: rep.override_notes || "",
-    });
-    try {
-      const detail = await fetchReport(rep.id);
-      setSelectedDetail(detail);
-    } catch {
-      setSelectedDetail(rep);
-    }
+    setSelectedDetail(rep);
+    setBase(formFrom(rep));
+    setForm(formFrom(rep));
+    fetchReport(rep.id).then(showDetail).catch((err) => setSaveMsg(`Error: ${err.message}`));
   }
 
   async function handleSaveOverride(e) {
     e.preventDefault();
     if (!selectedId) return;
+    const changes = changedFields(form, base);
+    if (Object.keys(changes).length === 0) {
+      setSaveMsg("Nothing changed.");
+      return;
+    }
     setSaving(true);
     setSaveMsg("");
     try {
-      const updated = await overrideTriage(selectedId, form);
+      const updated = await overrideTriage(selectedId, changes);
       setReports((prev) =>
         sortReports(prev.map((r) => (r.id === updated.id ? updated : r)))
       );
       const detail = await fetchReport(updated.id);
+      if (selectedRef.current !== updated.id) return;
       setSelectedDetail(detail);
-      setSaveMsg("Override saved & logged.");
+      setBase(formFrom(detail));
+      setForm(formFrom(detail));
+      setSaveMsg("Saved & logged.");
     } catch (err) {
       setSaveMsg(`Error: ${err.message}`);
     } finally {
@@ -263,6 +297,7 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
                     {r.needs_human_review && (
                       <span className="pill-review">Review</span>
                     )}
+                    {r.ai_status === "failed" && <span className="pill-review">AI unavailable</span>}
                     {r.human_overridden && (
                       <span className="pill-override">Overridden</span>
                     )}
@@ -278,6 +313,11 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
                   {r.ai_urgency ? ` · AI: ${r.ai_urgency}` : ""}
                   {r.rule_floor ? ` · Floor: ${r.rule_floor}` : ""}
                 </div>
+                {r.gate_flags?.some((f) => HINT_TEXT[f]) && (
+                  <div className="meta">
+                    Hint: {r.gate_flags.filter((f) => HINT_TEXT[f]).map((f) => HINT_TEXT[f]).join(" · ")}
+                  </div>
+                )}
                 {r.red_flags && r.red_flags.length > 0 && (
                   <div style={{ marginTop: "0.3rem" }}>
                     {r.red_flags.map((f, idx) => (
@@ -308,6 +348,12 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
               <p style={{ background: "#f8fafc", padding: "0.6rem", borderRadius: 6 }}>
                 {selectedDetail.text}
               </p>
+
+              {selectedDetail.ai_status === "failed" && (
+                <div className="error">
+                  No AI assessment: {selectedDetail.ai_error}. Urgency shown is a safe default. It is retried automatically.
+                </div>
+              )}
 
               <div className="meta" style={{ marginBottom: "0.5rem" }}>
                 <div>
@@ -359,6 +405,7 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
                       value={form.urgency}
                       onChange={(e) => setForm({ ...form, urgency: e.target.value })}
                     >
+                      {!base.urgency && <option value="">Not assessed yet</option>}
                       <option value="critical">Critical</option>
                       <option value="high">High</option>
                       <option value="medium">Medium</option>
@@ -371,6 +418,7 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
                       value={form.incident_type}
                       onChange={(e) => setForm({ ...form, incident_type: e.target.value })}
                     >
+                      {!base.incident_type && <option value="">Not assessed yet</option>}
                       <option value="medical">Medical</option>
                       <option value="fire">Fire</option>
                       <option value="flood">Flood</option>
@@ -385,6 +433,7 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
                       value={form.status}
                       onChange={(e) => setForm({ ...form, status: e.target.value })}
                     >
+                      {!base.status && <option value="">Waiting for AI</option>}
                       <option value="triaged">Triaged</option>
                       <option value="in_progress">In Progress</option>
                       <option value="dispatched">Dispatched</option>
@@ -415,7 +464,7 @@ export default function StaffDashboard({ user, onUserChange, wsEvent }) {
 
                 <div className="row" style={{ marginTop: "0.75rem" }}>
                   <button className="btn btn-primary" type="submit" disabled={saving}>
-                    {saving ? "Saving..." : "Save Override"}
+                    {saving ? "Saving..." : "Save Changes"}
                   </button>
                   {saveMsg && <span className="meta">{saveMsg}</span>}
                 </div>
