@@ -142,7 +142,8 @@ export default function LiveMapView({ user, wsStatus }) {
   // Initialize Leaflet map once (with offline grid layer underneath OSM tiles)
   useEffect(() => {
     if (!mapEl.current || mapRef.current) return;
-    const map = L.map(mapEl.current).setView(DEFAULT_CENTER, 12);
+    // Leaflet crashes if the page is left during an animated zoom
+    const map = L.map(mapEl.current, { zoomAnimation: false }).setView(DEFAULT_CENTER, 12);
 
     const OfflineGrid = L.GridLayer.extend({
       createTile() {

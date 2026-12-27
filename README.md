@@ -10,17 +10,26 @@ G1RESQ helps citizens report emergencies (text first, then voice and photos), us
 
 ## Current status
 
-We are in **Phase 1: the AI engine** (text-based emergency assessment with Gemma 3n). Backend, frontend and offline sync come later.
-
-| Milestone | What | Status |
+| Phase | What | Status |
 |---|---|---|
-| M0 | Run Gemma 3n E2B locally through Ollama, measure speed and RAM | Done |
-| M1 | Schema, versioned prompt, JSON validation, retry, safe fallback | Done |
-| M2 | Rule-based safety layer (urgency floor) and speed pass | **In progress** |
-| M3 | Gold test set and evaluation harness | Planned |
-| M4 | Package as one clean function, `assess_report(text)`, ready for FastAPI | Planned |
+| 1 | AI engine: safety rules, test sets, evaluation, `assess_report(text)` | Working |
+| 2 | Backend: login, roles, reports, background AI queue, live updates | Working |
+| 3 | Citizen page: text, GPS, status tracking | Working |
+| 4 | Staff dashboard: urgency queue, human override, audit trail | Working |
+| 5 | Map, ambulance booking and tracking, road routes, hospitals | Working with **simulated** ambulances and hospitals |
+| 6 | Offline: installable app, save on device, automatic sending, offline map and routes | Working |
+| 7 | Voice (Whisper) and photos (Gemma 3n) | Working |
+| 8 | PDF reports and analytics | Not started |
 
-Reference numbers (8 GB RAM laptop, Intel i5-1240P, CPU only, Gemma 3n E2B): about **14 s per report**, about **6.4 GB** of RAM used by the model. These come from 10 hand-picked reports, not a benchmark. The real measurements arrive with M3.
+### Measured AI results (gemma3n:e2b, prompt v3, 27 December 2026)
+
+| | `gold_v0` (45 reports) | `heldout_v1` (40 reports) |
+|---|---|---|
+| Emergencies rated high or critical | 30 of 30 | 28 of 28 |
+| Exact urgency level | 53.3% | 62.5% |
+| Low-urgency reports rated high or critical | 9 of 12 | 2 of 7 |
+
+These sets are small and written by the project team, not real emergency reports. Some safety rules were written with `gold_v0` in view, so `heldout_v1` is the fairer figure. The keyword rules alone catch only 9 of its 28 emergencies: they are a safety net, not a replacement for the model. Speed was about 10 s per report on a Ryzen 5 5500U with 16 GB RAM, CPU only. **It has not been tested on an 8 GB machine.**
 
 ---
 
@@ -61,28 +70,16 @@ Design principles we follow:
 ## Repository layout
 
 ```
-g1resq/
-├── ai_engine/                     Phase 1: importable Python package (no web dependencies)
-│   ├── g1resq_ai/
-│   │   ├── backends/              base.py (interface), ollama_backend.py
-│   │   ├── prompts/               triage_v1.py, triage_v2.py, triage_v3.py (one file per version)
-│   │   ├── safety/rules.py        rule-based urgency floor (English, Hinglish, Hindi)
-│   │   ├── config.py              settings and defaults
-│   │   ├── schemas.py             Pydantic models: LLMAssessment, IncidentAssessment
-│   │   ├── parsing.py             JSON extraction, validation, evidence check
-│   │   └── pipeline.py            assess_report(): the single entry point
-│   ├── evaluation/                gold.py (test-set format and validator); run_eval.py is a placeholder
-│   ├── data/gold/gold_v0.jsonl    hand-labelled test reports
-│   ├── scripts/                   m0_benchmark.py, m1_try_reports.py, m2_speed_diagnosis.py
-│   ├── results/                   script outputs (git-ignored)
-│   ├── tests/                     pytest tests (no Ollama needed)
-│   └── pyproject.toml
-├── backend/                       placeholder for Phase 3 (FastAPI)
-├── frontend/                      placeholder for Phase 5 (React)
-├── docs/                          architecture notes and labelling guidelines
-├── create_structure.py            re-creates the folder skeleton (safe to re-run)
-├── requirements.txt
-└── .env.example
+ai_engine/            AI package, no web dependencies
+  g1resq_ai/          pipeline.py (assess_report), safety/rules.py, g1resq_gate.py, prompts/, backends/
+  evaluation/         run_eval.py (measure), gold.py (check a test set)
+  data/gold/          gold_v0.jsonl, heldout_v1.jsonl
+backend/              FastAPI app, SQLite database, tests
+  app/routing.py      offline road routing
+  app/data/           main roads of central Delhi, (c) OpenStreetMap contributors, ODbL
+  scripts/            setup_models.py (Whisper), build_road_graph.py (another area)
+frontend/             React app with offline support
+start.ps1             one-command start
 ```
 
 ---
@@ -101,68 +98,37 @@ g1resq/
 
 No GPU is needed. Only `gemma3n:e2b` has been tested.
 
-### 1. Clone and create the environment
+### 1. Install and start (Windows)
 
-Windows (PowerShell):
+Install Git, Python 3.12, Node.js 20.12 or newer and Ollama, then in PowerShell:
 
 ```powershell
 git clone <repo-url>
-cd g1resq
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+cd G1RESQ
+.\start.ps1 -Setup     # first time, needs internet
+.\start.ps1            # every time after that, works offline
 ```
 
-macOS / Linux:
+Open http://localhost:8000. If PowerShell blocks the script, first run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
 
-```bash
-git clone <repo-url>
-cd g1resq
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+On macOS or Linux run the same steps by hand: `pip install -r requirements.txt`, `python backend/scripts/setup_models.py`, `ollama pull gemma3n:e2b`, `cd frontend && npm ci && npm run build`, then `python -m uvicorn backend.app.main:app` from the repository root.
+
+Demo logins: `citizen1 / citizen123`, `responder1 / responder123`, `coordinator1 / coord123`. Their passwords are public, so set `G1RESQ_DEMO_USERS=0` before the first start of any real installation.
+
+**Phones and other computers:** browsers allow GPS, microphone and offline mode only on `localhost` or HTTPS. Opening `http://192.168.x.x:8000` on a phone will not offer them. The start script therefore listens on this computer only.
+
+### 2. Run the tests
+
+```powershell
+pytest                    # everything, about 40 s, no Ollama needed
+pytest ai_engine/tests    # AI engine only
 ```
 
-`requirements.txt` installs the `ai_engine` package in editable mode, so `import g1resq_ai` works anywhere and your code changes take effect immediately.
+### 3. Measure the AI
 
-If PowerShell blocks the activation script, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` and try again.
-
-### 2. Install the model
-
-Install Ollama from ollama.com (Windows: `winget install Ollama.Ollama`), open a **new** terminal, then:
-
-```bash
-ollama pull gemma3n:e2b
-ollama list
-```
-
-The download is a few GB. Make sure the Ollama app is running before using the engine.
-
-### 3. Run the tests
-
-```bash
-pytest ai_engine/tests -q
-```
-
-All tests should pass (59 at the time of writing). They use a fake model backend, so they are instant and do not need Ollama.
-
-### 4. Try the real model
-
-```bash
-python ai_engine/scripts/m1_try_reports.py
-```
-
-This runs 10 sample reports through the full pipeline (about 3 to 4 minutes; the first report includes the model load). Results are saved to `ai_engine/results/`.
-
-Or use the engine from Python:
-
-```python
-from g1resq_ai.pipeline import assess_report
-
-result = assess_report("My father is not breathing at 12 Park Street")
-print(result.urgency, result.red_flags)
-print(result.summary)
-print(result.model_dump_json(indent=2))
+```powershell
+python ai_engine/evaluation/run_eval.py                                               # gold_v0, about 8 min
+python ai_engine/evaluation/run_eval.py --gold ai_engine/data/gold/heldout_v1.jsonl   # held-out set
 ```
 
 ### Configuration
@@ -188,7 +154,7 @@ Defaults live in `ai_engine/g1resq_ai/config.py` and are tuned for an 8 GB CPU-o
 
 1. Create a branch from `main`: `git checkout -b feature/short-description`
 2. Make your change, and add or update tests.
-3. Run `pytest ai_engine/tests -q`. Do not open a pull request with failing tests.
+3. Run `pytest`. Do not open a pull request with failing tests.
 4. Open a pull request with a short description of what changed and why. If the change affects AI behaviour, include before and after results.
 5. Keep pull requests small and focused, with imperative commit messages ("Add trapped-person rule").
 
@@ -200,7 +166,7 @@ Defaults live in `ai_engine/g1resq_ai/config.py` and are tuned for an 8 GB CPU-o
 - **The gold set is for measuring, not tuning.** Do not tune prompts against the same reports you report results on. We will introduce a dev/test split once the set is large enough.
 - **No real personal data.** Test reports must not contain real names, phone numbers or real home addresses. Invent them.
 - **Stay offline-first.** No cloud APIs in the AI engine. The engine must keep working with no internet.
-- **Keep the engine web-free.** `ai_engine` must not depend on FastAPI or any web framework, so Phase 3 can wrap it cleanly.
+- **Keep the engine web-free.** `ai_engine` must not depend on FastAPI or any web framework; the backend wraps it.
 - **Never commit secrets.** `.env` is git-ignored. Commit `.env.example` only.
 
 ### Adding reports to the gold test set
@@ -230,6 +196,9 @@ Label what the report **says**, not what you imagine might be true. Run `python 
 
 ## Known issues (good places to help)
 
+- **Low and medium reports are often rated too high.** Test messages and "the fire is out" reports can come back as high or critical. Staff see a hint such as "Text says it is resolved"; only a person may lower the urgency.
+- **Offline routing covers central Delhi main roads only.** Elsewhere the app shows a straight-line estimate and says so. Travel speeds are assumptions.
+- **Whisper `tiny` has not been measured on Hindi or Hinglish.** Set `G1RESQ_WHISPER_MODEL=base` or `small` to try a larger model.
 - **Vague reports are over-triaged.** With prompt v3, "help please" can come back as `critical` / `medical` with no supporting evidence.
 - **Type hallucination on non-emergencies.** "My phone battery is about to die, send help" is typed `medical`, with an invented `people_affected=1`. The evidence check cannot catch this, because it verifies quotes, not conclusions.
 - **`injuries` sometimes holds negative statements** such as "Nobody hurt".
@@ -240,13 +209,9 @@ Label what the report **says**, not what you imagine might be true. Run `python 
 
 ## Roadmap
 
-1. **AI model development** (current): text assessment, gold set, evaluation harness
-2. **AI intelligence:** image and voice reports, local RAG over verified emergency guidelines, duplicate detection, multi-incident summaries
-3. **Backend:** FastAPI services, SQLite, authentication, incident management, streaming responses
-4. **Offline infrastructure:** local storage, sync when connectivity returns, conflict handling
-5. **Frontend:** citizen, responder and command-centre interfaces
-6. **Advanced features:** offline maps, resource allocation, predictive analytics
-7. **Testing and deployment:** AI accuracy, critical-case recall, offline reliability, security
+1. PDF reports and analytics (Phase 8)
+2. Better urgency levels for low and medium reports (new prompt version, measured on both sets)
+3. Testing on an 8 GB computer, and Hindi speech measurements
 
 ---
 
@@ -254,7 +219,8 @@ Label what the report **says**, not what you imagine might be true. Run `python 
 
 | Problem | Fix |
 |---|---|
-| `Cannot reach Ollama` or connection errors | Start the Ollama app and retry. |
+| "AI unavailable" on reports | Start the Ollama app. Waiting reports are assessed automatically within a minute. |
+| "Whisper model is not installed" | Run `python backend/scripts/setup_models.py` once with internet. |
 | `model not found` | Run `ollama pull gemma3n:e2b`. |
 | Very slow responses or a frozen laptop | The model needs about 6.4 GB of RAM. Close browsers and other heavy apps. |
 | `pip install` fails on a new library | Check `python --version`. Use 3.12 inside the `.venv`. |
