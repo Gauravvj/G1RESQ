@@ -92,3 +92,59 @@ def test_media_rejects_unsupported_extension(tmp_path: Path):
             files={"file": ("doc.pdf", b"%PDF", "application/pdf")},
         )
         assert bad_img.status_code == 400
+
+
+def test_failed_transcription_keeps_the_recording(tmp_path: Path):
+    def broken(path):
+        raise RuntimeError("model missing")
+
+    with TestClient(create_app(db_path=tmp_path / "m3.db", assessor_fn=_fake_assessor, transcribe_fn=broken)) as c:
+        r = c.post("/api/media/transcribe", files={"file": ("a.webm", b"audio", "audio/webm")})
+        assert r.status_code == 201 and r.json()["transcribe_error"] == "model missing"
+        assert c.get(r.json()["url"]).content == b"audio"
+
+
+def test_uploaded_file_cannot_pose_as_a_web_page(tmp_path: Path):
+    with TestClient(create_app(db_path=tmp_path / "m4.db", assessor_fn=_fake_assessor, vision_fn=_fake_vision)) as c:
+        r = c.post("/api/media/photo", files={"file": ("x.jpg", b"<script>1</script>", "text/html")})
+        got = c.get(r.json()["url"])
+        assert got.headers["content-type"] == "image/jpeg"
+        assert got.headers["x-content-type-options"] == "nosniff"
+
+
+def test_photo_is_described_after_triage_and_only_raises_urgency(tmp_path: Path):
+    import time
+
+    calls = []
+
+    def assess(text):
+        calls.append(text)
+        return _fake_assessor("fire" if len(calls) == 1 else "calm")   # second answer is lower
+
+    app = create_app(db_path=tmp_path / "m5.db", assessor_fn=assess, vision_fn=_fake_vision)
+    with TestClient(app) as c:
+        img = c.post("/api/media/photo?analyze=false", files={"file": ("x.jpg", b"jpg", "image/jpeg")}).json()
+        assert img["caption"] == ""
+        rid = c.post("/api/reports", json={"text": "look", "attachment_ids": [img["attachment_id"]]}).json()["id"]
+        deadline = time.time() + 5
+        while time.time() < deadline and len(calls) < 2:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        d = c.get(f"/api/reports/{rid}").json()
+        assert "Smoke rising" in d["attachments"][0]["transcript_or_caption"]
+        assert len(calls) == 2 and d["urgency"] == "high"
+
+
+def test_real_decoder_reads_audio(tmp_path: Path):
+    """The fake transcriber hid a decoder that failed on every clip."""
+    import wave
+
+    from faster_whisper.audio import decode_audio
+
+    path = tmp_path / "tone.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x10" * 16000)
+    assert len(decode_audio(str(path))) == 16000

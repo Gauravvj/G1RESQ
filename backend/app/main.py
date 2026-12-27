@@ -33,7 +33,8 @@ def create_app(
     resolved_db = db_path or settings.db_path
     ws_manager = ConnectionManager()
     ai_worker = AIQueueWorker(
-        resolved_db, ws_manager, assessor_fn=assessor_fn, retry_sec=settings.ai_retry_sec
+        resolved_db, ws_manager, assessor_fn=assessor_fn, retry_sec=settings.ai_retry_sec,
+        vision_fn=vision_fn or analyze_photo_local,
     )
 
     @asynccontextmanager

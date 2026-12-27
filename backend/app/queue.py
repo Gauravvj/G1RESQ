@@ -3,7 +3,8 @@
 Runs one report at a time through g1resq_ai.pipeline.assess_report() so local
 Gemma 3n E2B stays within the 8 GB RAM budget. The most urgent reports (by the
 instant safety rules) go first. Waiting reports survive a restart, and reports
-that failed because the model was unavailable are tried again.
+that failed because the model was unavailable are tried again. Photos are
+described afterwards, so a slow photo never delays an urgent text report.
 """
 from __future__ import annotations
 
@@ -16,12 +17,15 @@ from typing import Callable, Optional
 
 from g1resq_ai.pipeline import assess_report
 
+from g1resq_ai.schemas import max_urgency
+
 from .db import get_connection, public_report, row_to_report_dict, utc_now
 from .ws import ConnectionManager
 
 log = logging.getLogger("g1resq.queue")
 
 _PRIORITY = {"critical": 0, "high": 1}
+_PHOTO_PRIORITY = 9
 _BACKEND_ERROR = "LLM backend error"
 MAX_BAD_ANSWERS = 3   # stop retrying a report the model repeatedly cannot answer
 
@@ -33,14 +37,16 @@ class AIQueueWorker:
         ws_manager: ConnectionManager,
         assessor_fn: Optional[Callable[[str], object]] = None,
         retry_sec: float = 30.0,
+        vision_fn: Optional[Callable[[Path], str]] = None,
     ) -> None:
+        self.vision_fn = vision_fn
         self.db_path = db_path
         self.ws_manager = ws_manager
         self.assessor_fn = assessor_fn
         self.retry_sec = retry_sec
         self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self._seq = itertools.count()
-        self._waiting: set[str] = set()
+        self._waiting: set[tuple[str, str]] = set()
         self._tasks: list[asyncio.Task] = []
 
     def _assess(self, text: str, metadata: dict):
@@ -52,6 +58,8 @@ class AIQueueWorker:
         if self._tasks:
             return
         self._requeue("ai_status IN ('queued', 'processing')")
+        for report_id in self._undescribed_photos():
+            self._put("photo", report_id, _PHOTO_PRIORITY)
         self._tasks = [
             asyncio.create_task(self._run(), name="g1resq-ai-worker"),
             asyncio.create_task(self._retry_loop(), name="g1resq-ai-retry"),
@@ -64,9 +72,12 @@ class AIQueueWorker:
         self._tasks = []
 
     def enqueue(self, report_id: str, rule_floor: Optional[str] = None) -> None:
-        if report_id not in self._waiting:
-            self._waiting.add(report_id)
-            self._queue.put_nowait((_PRIORITY.get(rule_floor, 2), next(self._seq), report_id))
+        self._put("report", report_id, _PRIORITY.get(rule_floor, 2))
+
+    def _put(self, kind: str, report_id: str, priority: int) -> None:
+        if (kind, report_id) not in self._waiting:
+            self._waiting.add((kind, report_id))
+            self._queue.put_nowait((priority, next(self._seq), kind, report_id))
 
     def pending_count(self) -> int:
         return self._queue.qsize()
@@ -94,7 +105,15 @@ class AIQueueWorker:
 
     async def _run(self) -> None:
         while True:
-            _, _, report_id = await self._queue.get()
+            _, _, kind, report_id = await self._queue.get()
+            if kind == "photo":
+                try:
+                    await self._process_photos(report_id)
+                except Exception:
+                    log.exception("Photo description failed for %s", report_id)
+                finally:
+                    self._waiting.discard((kind, report_id))
+                continue
             try:
                 await self._process_one(report_id)
             except asyncio.CancelledError:
@@ -106,7 +125,7 @@ class AIQueueWorker:
                 except Exception:
                     log.exception("Could not record the failure of %s", report_id)
             finally:
-                self._waiting.discard(report_id)
+                self._waiting.discard((kind, report_id))
 
     async def _mark_failed(self, report_id: str, error: str) -> None:
         """No AI result: keep the rule floor, treat as at least high, ask for a human."""
@@ -164,7 +183,7 @@ class AIQueueWorker:
         finally:
             conn.close()
 
-        metadata = {"location_known": row["latitude"] is not None or bool(row["location_text"])}
+        metadata = self._metadata(row)
         assessment = await asyncio.to_thread(self._assess, row["text"], metadata)
 
         if assessment.fallback_used:
@@ -174,8 +193,71 @@ class AIQueueWorker:
 
         self._save(report_id, assessment)
         await self._publish(report_id)
+        if self._undescribed_photos(report_id):
+            self._put("photo", report_id, _PHOTO_PRIORITY)
         # The model works: assess everything that failed while it was down.
         self._requeue(f"ai_status = 'failed' AND ai_attempts < {MAX_BAD_ANSWERS}")
+
+    def _metadata(self, row) -> dict:
+        conn = get_connection(self.db_path)
+        try:
+            captions = conn.execute(
+                "SELECT transcript_or_caption FROM attachments WHERE report_id = ? AND media_type = 'image' AND transcript_or_caption != ''",
+                (row["id"],),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {
+            "location_known": row["latitude"] is not None or bool(row["location_text"]),
+            "photo_caption": " ".join(c[0] for c in captions),
+        }
+
+    def _undescribed_photos(self, report_id: Optional[str] = None) -> list[str]:
+        conn = get_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT r.id FROM reports r JOIN attachments a ON a.report_id = r.id
+                WHERE a.media_type = 'image' AND a.transcript_or_caption = '' AND r.ai_status = 'done'
+                  AND (? IS NULL OR r.id = ?)
+                """,
+                (report_id, report_id),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [r["id"] for r in rows]
+
+    async def _process_photos(self, report_id: str) -> None:
+        """Describe new photos, then assess again with them. Urgency can only go up."""
+        conn = get_connection(self.db_path)
+        try:
+            photos = conn.execute(
+                "SELECT id, storage_path FROM attachments WHERE report_id = ? AND media_type = 'image' AND transcript_or_caption = ''",
+                (report_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        described = False
+        for photo in photos:
+            caption = (await asyncio.to_thread(self.vision_fn, Path(photo["storage_path"])) or "").strip()
+            if not caption:
+                continue
+            conn = get_connection(self.db_path)
+            try:
+                conn.execute("UPDATE attachments SET transcript_or_caption = ? WHERE id = ?", (caption, photo["id"]))
+                conn.commit()
+                row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+            finally:
+                conn.close()
+            described = True
+        if not described:
+            return
+        await self._publish(report_id)   # staff see the description straight away
+        assessment = await asyncio.to_thread(self._assess, row["text"], self._metadata(row))
+        if not assessment.fallback_used:
+            assessment.urgency = max_urgency(assessment.urgency, row["urgency"])
+            self._save(report_id, assessment)
+            await self._publish(report_id)
 
     def _save(self, report_id: str, a) -> None:
         def dump(value) -> str:
