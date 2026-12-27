@@ -10,6 +10,7 @@ import {
   stepDispatch,
   suggestDispatch,
 } from "./api";
+import { onLiveEvent } from "./live";
 
 const URGENCY_COLOR = {
   critical: "#dc2626",
@@ -31,7 +32,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export default function LiveMapView({ user, wsEvent }) {
+export default function LiveMapView({ user, wsStatus }) {
   const mapEl = useRef(null);
   const mapRef = useRef(null);
   const layerRef = useRef(null);
@@ -53,7 +54,7 @@ export default function LiveMapView({ user, wsEvent }) {
       const [hData, aData, dData] = await Promise.all([
         fetchHospitals(),
         fetchAmbulances(),
-        fetchDispatches(),
+        isStaff ? fetchDispatches() : { dispatches: [] },
       ]);
       const hList = hData.hospitals || [];
       const aList = aData.ambulances || [];
@@ -84,15 +85,25 @@ export default function LiveMapView({ user, wsEvent }) {
     }
   }
 
-  useEffect(() => {
-    refreshAll();
-  }, [isStaff]);
+  const refreshRef = useRef(refreshAll);
+  refreshRef.current = refreshAll;
 
   useEffect(() => {
-    if (wsEvent?.event === "dispatch.updated" || wsEvent?.event === "report.updated" || wsEvent?.event === "report.created") {
-      refreshAll();
-    }
-  }, [wsEvent]);
+    refreshAll();
+  }, [isStaff, wsStatus === "connected"]);
+
+  useEffect(() => {
+    let timer = null;   // several events in a row need only one refresh
+    const off = onLiveEvent((msg) => {
+      if (msg.event === "ready") return;
+      clearTimeout(timer);
+      timer = setTimeout(() => refreshRef.current(), 150);
+    });
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, []);
 
   // Initialize Leaflet map once (with offline grid layer underneath OSM tiles)
   useEffect(() => {

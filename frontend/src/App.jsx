@@ -1,15 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  connectReportsWS,
   fetchMe,
   fetchReport,
   getStoredToken,
+  isUnreachable,
   login,
   setStoredToken,
   submitReport,
   uploadAudioTranscribe,
   uploadPhoto,
 } from "./api";
+import { onLiveEvent, startLive, subscribe } from "./live";
 import StaffDashboard from "./StaffDashboard";
 import LiveMapView from "./LiveMapView";
 import {
@@ -19,6 +20,28 @@ import {
 } from "./offlineQueue";
 
 const TRACKED_KEY = "g1resq_tracked_ids";
+const USER_KEY = "g1resq_user";
+
+const STATUS_TEXT = {
+  pending_ai: "Received, waiting for assessment",
+  triaged: "Assessed, waiting for a responder",
+  in_progress: "A responder is handling it",
+  dispatched: "Ambulance assigned",
+  resolved: "Closed",
+};
+
+const AI_TEXT = {
+  queued: "waiting",
+  processing: "working",
+  done: "done",
+  failed: "unavailable, a person will review this",
+};
+
+function newClientId() {
+  // randomUUID only exists on HTTPS or localhost
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 function loadTrackedIds() {
   try {
@@ -48,11 +71,12 @@ export default function App() {
 
   const [trackedIds, setTrackedIds] = useState(loadTrackedIds);
   const [reports, setReports] = useState({});
+  const trackedRef = useRef(trackedIds);
+  trackedRef.current = trackedIds;
   const [lookupId, setLookupId] = useState("");
   const [lookupError, setLookupError] = useState("");
 
   const [wsStatus, setWsStatus] = useState("connecting");
-  const [wsEvent, setWsEvent] = useState(null);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [offlineOutbox, setOfflineOutbox] = useState([]);
   const [syncMsg, setSyncMsg] = useState("");
@@ -63,23 +87,39 @@ export default function App() {
   const [loginPass, setLoginPass] = useState("citizen123");
   const [loginError, setLoginError] = useState("");
 
-  // Restore session if token exists
+  function changeUser(u) {
+    setUser(u);
+    if (u) localStorage.setItem(USER_KEY, JSON.stringify(u));
+    else localStorage.removeItem(USER_KEY);
+  }
+
+  // Restore session. Offline we keep the last known user; the server still checks every request.
   useEffect(() => {
-    if (getStoredToken()) {
-      fetchMe().then((u) => {
-        if (u) setUser(u);
+    if (!getStoredToken()) return;
+    fetchMe()
+      .then(changeUser)
+      .catch((err) => {
+        if (isUnreachable(err)) {
+          setUser(JSON.parse(localStorage.getItem(USER_KEY) || "null"));
+        } else {
+          setStoredToken("");
+          changeUser(null);
+        }
       });
-    }
   }, []);
 
-  // Load initial tracked reports + offline outbox
-  useEffect(() => {
-    listOfflineReports().then(setOfflineOutbox).catch(() => {});
-    trackedIds.forEach((id) => {
+  function refreshTracked() {
+    trackedRef.current.forEach((id) => {
       fetchReport(id)
         .then((rep) => setReports((prev) => ({ ...prev, [rep.id]: rep })))
         .catch(() => {});
     });
+  }
+
+  // Load initial tracked reports + offline outbox
+  useEffect(() => {
+    listOfflineReports().then(setOfflineOutbox).catch(() => {});
+    refreshTracked();
   }, []);
 
   async function runSync() {
@@ -119,24 +159,38 @@ export default function App() {
     };
   }, []);
 
-  // WebSocket live updates
+  // Live updates, reconnecting by itself. After a gap, fetch what was missed.
+  useEffect(
+    () =>
+      startLive((status) => {
+        setWsStatus(status);
+        if (status === "connected") refreshTracked();
+      }),
+    []
+  );
+
+  useEffect(
+    () =>
+      onLiveEvent((msg) => {
+        if (msg.event !== "report.updated") return;
+        const rep = msg.data;
+        if (!trackedRef.current.includes(rep.id)) return;
+        // Updates carry no attachments, so keep the ones we have
+        setReports((prev) => ({ ...prev, [rep.id]: { ...prev[rep.id], ...rep } }));
+      }),
+    []
+  );
+
   useEffect(() => {
-    const ws = connectReportsWS(
-      (msg) => {
-        setWsEvent(msg);
-        if (msg?.data?.id) {
-          setReports((prev) => {
-            if (!prev[msg.data.id] && !trackedIds.includes(msg.data.id)) {
-              return prev;
-            }
-            return { ...prev, [msg.data.id]: msg.data };
-          });
-        }
-      },
-      setWsStatus
-    );
-    return () => ws.close();
-  }, [trackedIds]);
+    subscribe(getStoredToken(), trackedIds);
+  }, [trackedIds, user]);
+
+  // Safety net while live updates are down
+  useEffect(() => {
+    if (wsStatus === "connected") return;
+    const t = setInterval(refreshTracked, 10000);
+    return () => clearInterval(t);
+  }, [wsStatus]);
 
   function handleCaptureGPS() {
     if (!navigator.geolocation) {
@@ -169,22 +223,17 @@ export default function App() {
     }
     setSubmitting(true);
     setSyncMsg("");
-    const clientId =
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `cli_${Date.now()}`;
     const payload = {
       text: text.trim(),
       reporter_name: reporterName.trim() || null,
       location_text: locationText.trim() || null,
       latitude: coords?.lat ?? null,
       longitude: coords?.lng ?? null,
-      client_id: clientId,
+      client_id: newClientId(),
       attachment_ids: attachments.map((a) => a.attachment_id),
     };
 
     try {
-      if (!navigator.onLine) throw new TypeError("Offline");
       const created = await submitReport(payload);
       const nextIds = [created.id, ...trackedIds.filter((id) => id !== created.id)];
       setTrackedIds(nextIds);
@@ -195,7 +244,7 @@ export default function App() {
       setAttachments([]);
       setMediaStatus("");
     } catch (err) {
-      if (!navigator.onLine || err instanceof TypeError) {
+      if (isUnreachable(err)) {
         const offlineItem = {
           ...payload,
           created_at: new Date().toISOString(),
@@ -207,7 +256,7 @@ export default function App() {
         setLocationText("");
         setAttachments([]);
         setMediaStatus("");
-        setSyncMsg("Saved locally offline. Will auto-sync when connected.");
+        setSyncMsg("The server cannot be reached. Your report is saved on this device and will be sent automatically. If life is at risk, also call your local emergency number.");
       } else {
         setSubmitError(err.message);
       }
@@ -311,7 +360,7 @@ export default function App() {
     try {
       const data = await login(loginUser, loginPass);
       setStoredToken(data.access_token);
-      setUser(data.user);
+      changeUser(data.user);
       setShowLogin(false);
     } catch (err) {
       setLoginError(err.message);
@@ -320,7 +369,7 @@ export default function App() {
 
   function handleLogout() {
     setStoredToken("");
-    setUser(null);
+    changeUser(null);
   }
 
   const orderedReports = trackedIds
@@ -361,7 +410,7 @@ export default function App() {
               ? "Offline Mode"
               : wsStatus === "connected"
               ? "Live Connected"
-              : "Reconnecting..."}
+              : "Server unreachable, retrying..."}
           </span>
           {offlineOutbox.length > 0 && isOnline && (
             <button className="btn btn-secondary btn-sm" onClick={runSync}>
@@ -377,7 +426,7 @@ export default function App() {
               className="btn btn-secondary btn-sm"
               onClick={() => setShowLogin((s) => !s)}
             >
-              {getStoredToken() ? "Account" : "Sign in"}
+              Sign in
             </button>
           )}
         </div>
@@ -416,9 +465,9 @@ export default function App() {
       )}
 
       {view === "map" ? (
-        <LiveMapView user={user} wsEvent={wsEvent} />
+        <LiveMapView user={user} wsStatus={wsStatus} />
       ) : view === "staff" ? (
-        <StaffDashboard user={user} onUserChange={setUser} wsEvent={wsEvent} />
+        <StaffDashboard user={user} onUserChange={changeUser} wsStatus={wsStatus} />
       ) : (
       <main className="container">
         <section className="card">
@@ -583,8 +632,8 @@ export default function App() {
                 </div>
                 <p style={{ margin: "0.4rem 0" }}>{r.text}</p>
                 <div className="meta">
-                  Status: <strong>{r.status}</strong> · AI:{" "}
-                  <strong>{r.ai_status}</strong>
+                  Status: <strong>{STATUS_TEXT[r.status] || r.status}</strong> · AI:{" "}
+                  <strong>{AI_TEXT[r.ai_status] || r.ai_status}</strong>
                   {r.incident_type ? ` · Type: ${r.incident_type}` : ""}
                   {r.human_overridden ? " · Reviewed by staff" : ""}
                 </div>
