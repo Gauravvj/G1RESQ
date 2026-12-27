@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchReport,
+  isUnreachable,
   listReports,
   login,
   overrideTriage,
+  savedReports,
   setStoredToken,
 } from "./api";
 import { onLiveEvent } from "./live";
@@ -78,6 +80,16 @@ export default function StaffDashboard({ user, onUserChange, wsStatus }) {
       const data = await listReports();
       setReports(sortReports(data));
     } catch (err) {
+      if (isUnreachable(err)) {
+        const saved = savedReports();
+        if (saved) {
+          setReports((prev) => (prev.length ? prev : sortReports(saved.reports)));
+          setError(`The server cannot be reached. Showing reports saved at ${new Date(saved.at).toLocaleString()}.`);
+          return;
+        }
+        setError("The server cannot be reached, and no reports are saved on this device yet.");
+        return;
+      }
       if (err.status === 401) {
         setStoredToken("");
         onUserChange(null);
@@ -122,7 +134,9 @@ export default function StaffDashboard({ user, onUserChange, wsStatus }) {
     setSelectedDetail(rep);
     setBase(formFrom(rep));
     setForm(formFrom(rep));
-    fetchReport(rep.id).then(showDetail).catch((err) => setSaveMsg(`Error: ${err.message}`));
+    fetchReport(rep.id).then(showDetail).catch((err) =>
+      setSaveMsg(isUnreachable(err) ? "Showing the saved copy: the server cannot be reached." : `Error: ${err.message}`)
+    );
   }
 
   async function handleSaveOverride(e) {

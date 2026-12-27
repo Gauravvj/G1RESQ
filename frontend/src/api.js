@@ -1,4 +1,5 @@
 const API_BASE = "";
+export const STAFF_CACHE_KEY = "g1resq_staff_cache"; // removed at sign-out
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -45,11 +46,12 @@ export async function login(username, password) {
 }
 
 export async function submitReport(payload) {
-  const res = await fetch(`${API_BASE}/api/reports`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(payload),
-  });
+  const send = (headers) =>
+    fetch(`${API_BASE}/api/reports`, { method: "POST", headers, body: JSON.stringify(payload) });
+  const json = { "Content-Type": "application/json" };
+  let res = await send(authHeaders(json));
+  // An expired login must never block an emergency: send it anonymously
+  if (res.status === 401) res = await send(json);
   if (!res.ok) await fail(res, "Failed to submit report");
   return res.json();
 }
@@ -71,7 +73,20 @@ export async function listReports({ statusFilter = "", urgencyFilter = "" } = {}
     headers: authHeaders(),
   });
   if (!res.ok) await fail(res, "Failed to load reports");
-  return res.json();
+  const reports = await res.json();
+  if (!qs) {
+    localStorage.setItem(STAFF_CACHE_KEY, JSON.stringify({ at: new Date().toISOString(), reports: reports.slice(0, 200) }));
+  }
+  return reports;
+}
+
+// Last full list this device received, for when the server cannot be reached
+export function savedReports() {
+  try {
+    return JSON.parse(localStorage.getItem(STAFF_CACHE_KEY));
+  } catch {
+    return null;
+  }
 }
 
 export async function overrideTriage(reportId, payload) {
@@ -152,7 +167,6 @@ export async function uploadAudioTranscribe(file) {
   formData.append("file", file);
   const res = await fetch(`${API_BASE}/api/media/transcribe`, {
     method: "POST",
-    headers: authHeaders(),
     body: formData,
   });
   if (!res.ok) await fail(res, "Audio transcription failed");
@@ -162,9 +176,8 @@ export async function uploadAudioTranscribe(file) {
 export async function uploadPhoto(file) {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch(`${API_BASE}/api/media/photo`, {
+  const res = await fetch(`${API_BASE}/api/media/photo?analyze=false`, {
     method: "POST",
-    headers: authHeaders(),
     body: formData,
   });
   if (!res.ok) await fail(res, "Photo upload failed");

@@ -6,6 +6,7 @@ import {
   isUnreachable,
   login,
   setStoredToken,
+  STAFF_CACHE_KEY,
   submitReport,
   uploadAudioTranscribe,
   uploadPhoto,
@@ -15,12 +16,40 @@ import StaffDashboard from "./StaffDashboard";
 import LiveMapView from "./LiveMapView";
 import {
   listOfflineReports,
+  removeOfflineReport,
   saveOfflineReport,
-  syncOfflineOutbox,
+  syncOutbox,
 } from "./offlineQueue";
 
 const TRACKED_KEY = "g1resq_tracked_ids";
 const USER_KEY = "g1resq_user";
+const REPORTS_KEY = "g1resq_tracked_reports";
+const MAX_MEDIA = 5;
+
+function readJson(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// Phone photos can be over 10 MB; 1600 px is plenty for staff and for the AI.
+async function shrinkPhoto(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bmp.width * scale);
+    canvas.height = Math.round(bmp.height * scale);
+    canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", 0.85));
+    if (blob) return { blob, name: "photo.jpg" };
+  } catch {
+    // Unknown format: send the original and let the server decide
+  }
+  return { blob: file, name: file.name };
+}
 
 const STATUS_TEXT = {
   pending_ai: "Received, waiting for assessment",
@@ -68,9 +97,10 @@ export default function App() {
   const [recording, setRecording] = useState(false);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+  const attachmentsRef = useRef([]);
 
   const [trackedIds, setTrackedIds] = useState(loadTrackedIds);
-  const [reports, setReports] = useState({});
+  const [reports, setReports] = useState(() => readJson(REPORTS_KEY, {}));
   const trackedRef = useRef(trackedIds);
   trackedRef.current = trackedIds;
   const [lookupId, setLookupId] = useState("");
@@ -90,7 +120,10 @@ export default function App() {
   function changeUser(u) {
     setUser(u);
     if (u) localStorage.setItem(USER_KEY, JSON.stringify(u));
-    else localStorage.removeItem(USER_KEY);
+    else {
+      localStorage.removeItem(USER_KEY);
+      localStorage.removeItem(STAFF_CACHE_KEY);   // other people's reports leave with the login
+    }
   }
 
   // Restore session. Offline we keep the last known user; the server still checks every request.
@@ -100,7 +133,7 @@ export default function App() {
       .then(changeUser)
       .catch((err) => {
         if (isUnreachable(err)) {
-          setUser(JSON.parse(localStorage.getItem(USER_KEY) || "null"));
+          setUser(readJson(USER_KEY, null));
         } else {
           setStoredToken("");
           changeUser(null);
@@ -123,32 +156,50 @@ export default function App() {
   }, []);
 
   async function runSync() {
-    const { synced } = await syncOfflineOutbox(submitReport);
+    let result;
+    try {
+      result = await syncOutbox({
+        uploadAudio: uploadAudioTranscribe, uploadPhoto, submitReport, isUnreachable,
+      });
+    } finally {
+      setOfflineOutbox(await listOfflineReports());
+    }
+    const { synced } = result;
     if (synced.length > 0) {
-      const remaining = await listOfflineReports();
-      setOfflineOutbox(remaining);
-      const newIds = synced.map((s) => s.report.id);
+      const newIds = synced.map((r) => r.id);
       setTrackedIds((prev) => {
         const merged = [...newIds, ...prev.filter((id) => !newIds.includes(id))];
         saveTrackedIds(merged);
         return merged;
       });
-      setReports((prev) => {
-        const next = { ...prev };
-        synced.forEach((s) => {
-          next[s.report.id] = s.report;
-        });
-        return next;
-      });
-      setSyncMsg(`Synced ${synced.length} offline report(s).`);
+      setReports((prev) => ({ ...prev, ...Object.fromEntries(synced.map((r) => [r.id, r])) }));
+      setSyncMsg(synced.length === 1 ? "Report sent." : `${synced.length} saved reports sent.`);
     }
+    return result;
   }
+  const syncRef = useRef(runSync);
+  syncRef.current = runSync;
+
+  // Saved reports are retried when the app opens, on reconnect, and every 15 s
+  useEffect(() => {
+    const go = () => syncRef.current().catch(() => {});
+    go();
+    const t = setInterval(async () => {
+      if ((await listOfflineReports().catch(() => [])).length) go();
+    }, 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    const keep = trackedIds.slice(0, 20).filter((id) => reports[id]).map((id) => [id, reports[id]]);
+    localStorage.setItem(REPORTS_KEY, JSON.stringify(Object.fromEntries(keep)));
+  }, [reports, trackedIds]);
 
   // Online / offline detection + auto-sync on reconnect
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
-      runSync();
+      syncRef.current().catch(() => {});
     };
     const onOffline = () => setIsOnline(false);
     window.addEventListener("online", onOnline);
@@ -164,7 +215,10 @@ export default function App() {
     () =>
       startLive((status) => {
         setWsStatus(status);
-        if (status === "connected") refreshTracked();
+        if (status === "connected") {
+          refreshTracked();
+          syncRef.current().catch(() => {});
+        }
       }),
     []
   );
@@ -217,52 +271,62 @@ export default function App() {
   async function handleSubmit(e) {
     e.preventDefault();
     setSubmitError("");
-    if (!text.trim()) {
-      setSubmitError("Please describe the emergency.");
+    if (!text.trim() && attachments.length === 0) {
+      setSubmitError("Please describe the emergency, or add a voice message or photo.");
       return;
     }
     setSubmitting(true);
     setSyncMsg("");
-    const payload = {
+    const item = {
+      client_id: newClientId(),
       text: text.trim(),
       reporter_name: reporterName.trim() || null,
       location_text: locationText.trim() || null,
       latitude: coords?.lat ?? null,
       longitude: coords?.lng ?? null,
-      client_id: newClientId(),
-      attachment_ids: attachments.map((a) => a.attachment_id),
+      media: attachments.map(({ url, ...m }) => m),
+      created_at: new Date().toISOString(),
     };
-
     try {
-      const created = await submitReport(payload);
-      const nextIds = [created.id, ...trackedIds.filter((id) => id !== created.id)];
-      setTrackedIds(nextIds);
-      saveTrackedIds(nextIds);
-      setReports((prev) => ({ ...prev, [created.id]: created }));
+      // Save on the device first, then send: closing the page cannot lose it
+      await saveOfflineReport(item);
+      attachmentsRef.current = [];
+      attachments.forEach((a) => URL.revokeObjectURL(a.url));
       setText("");
       setLocationText("");
       setAttachments([]);
       setMediaStatus("");
-    } catch (err) {
-      if (isUnreachable(err)) {
-        const offlineItem = {
-          ...payload,
-          created_at: new Date().toISOString(),
-          sync_status: "pending_sync",
-        };
-        await saveOfflineReport(offlineItem);
-        setOfflineOutbox(await listOfflineReports());
-        setText("");
-        setLocationText("");
-        setAttachments([]);
-        setMediaStatus("");
-        setSyncMsg("The server cannot be reached. Your report is saved on this device and will be sent automatically. If life is at risk, also call your local emergency number.");
-      } else {
-        setSubmitError(err.message);
+      await runSync();
+      // A sync that was already running may have missed the new report
+      if ((await listOfflineReports()).some((i) => i.client_id === item.client_id && !i.error)) await runSync();
+      if ((await listOfflineReports()).some((i) => i.client_id === item.client_id && !i.error)) {
+        setSyncMsg(
+          "The server cannot be reached. Your report is saved on this device and will be sent automatically. If life is at risk, also call your local emergency number."
+        );
       }
+    } catch (err) {
+      setSubmitError(`Could not save or send the report: ${err.message}. Please call your local emergency number.`);
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function resolveFailed(item, retry) {
+    if (retry) await saveOfflineReport({ ...item, error: undefined });
+    else await removeOfflineReport(item.client_id);
+    await runSync();
+  }
+
+  function addAttachment(kind, blob, name) {
+    const att = { key: newClientId(), kind, blob, name, url: URL.createObjectURL(blob) };
+    attachmentsRef.current = [...attachmentsRef.current, att];
+    setAttachments(attachmentsRef.current);
+    return att.key;
+  }
+
+  function removeAttachment(key) {
+    attachmentsRef.current = attachmentsRef.current.filter((a) => a.key !== key);
+    setAttachments(attachmentsRef.current);
   }
 
   async function handleToggleRecording() {
@@ -285,14 +349,16 @@ export default function App() {
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
-        const file = new File([blob], `voice_${Date.now()}.webm`, { type: "audio/webm" });
-        await handleAudioFile(file);
+        // Safari records mp4, Chrome and Firefox webm or ogg
+        const type = (recorder.mimeType || "audio/webm").split(";")[0];
+        const ext = { "audio/mp4": "m4a", "audio/ogg": "ogg" }[type] || "webm";
+        const blob = new Blob(audioChunksRef.current, { type });
+        await handleAudioFile(new File([blob], `voice_${Date.now()}.${ext}`, { type }));
       };
       mediaRecorderRef.current = recorder;
       recorder.start();
       setRecording(true);
-      setMediaStatus("Recording... click 'Stop & Transcribe' when done.");
+      setMediaStatus("Recording... click 'Stop Recording' when done.");
     } catch (err) {
       setMediaStatus(`Microphone error: ${err.message}`);
     }
@@ -300,41 +366,54 @@ export default function App() {
 
   async function handleAudioFile(file) {
     if (!file) return;
-    setMediaStatus("Transcribing voice locally with Whisper (may take a few seconds)...");
+    if (attachmentsRef.current.length >= MAX_MEDIA) {
+      setMediaStatus(`At most ${MAX_MEDIA} attachments.`);
+      return;
+    }
+    const key = addAttachment("audio", file, file.name);
+    setMediaStatus("Voice attached. Writing down the words... you can already submit.");
     try {
       const res = await uploadAudioTranscribe(file);
-      if (res.transcript) {
-        setText((prev) => (prev.trim() ? `${prev.trim()} ${res.transcript}` : res.transcript));
-      }
-      setAttachments((prev) => [...prev, res]);
-      setMediaStatus(
-        res.transcript
-          ? `Transcribed (${res.language}): "${res.transcript}"`
-          : "Audio attached (no speech detected)."
+      // Submitted or removed in the meantime: leave the new form alone
+      if (!attachmentsRef.current.some((a) => a.key === key)) return;
+      attachmentsRef.current = attachmentsRef.current.map((a) =>
+        a.key === key
+          ? { ...a, attachment_id: res.attachment_id, transcript: res.transcript, in_text: Boolean(res.transcript) }
+          : a
       );
+      setAttachments(attachmentsRef.current);
+      if (res.transcript) {
+        setText((prev) => `${prev.trim()} ${res.transcript}`.trim());
+        setMediaStatus(`Transcribed (${res.language}). Please check the text above, it can contain mistakes.`);
+      } else {
+        setMediaStatus(
+          res.transcribe_error
+            ? "Voice attached. Automatic transcription is unavailable, staff will listen to it."
+            : "Voice attached. No speech was recognised."
+        );
+      }
     } catch (err) {
-      setMediaStatus(`Voice error: ${err.message}`);
+      if (!attachmentsRef.current.some((a) => a.key === key)) return;
+      if (isUnreachable(err)) {
+        setMediaStatus("Voice saved on this device. It will be sent and transcribed when the server is reachable.");
+      } else {
+        removeAttachment(key);
+        setMediaStatus(`Voice error: ${err.message}`);
+      }
     }
   }
 
   async function handlePhotoFile(e) {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
-    setMediaStatus("Uploading & analyzing photo with local Gemma 3n vision...");
-    try {
-      const res = await uploadPhoto(file);
-      setAttachments((prev) => [...prev, res]);
-      if (res.caption) {
-        setText((prev) => (prev.trim() ? prev : `Photo report: ${res.caption}`));
-        setMediaStatus(`Photo analyzed: ${res.caption}`);
-      } else {
-        setMediaStatus("Photo attached (vision caption unavailable).");
-      }
-    } catch (err) {
-      setMediaStatus(`Photo error: ${err.message}`);
-    } finally {
-      e.target.value = "";
+    if (attachmentsRef.current.length >= MAX_MEDIA) {
+      setMediaStatus(`At most ${MAX_MEDIA} attachments.`);
+      return;
     }
+    const { blob, name } = await shrinkPhoto(file);
+    addAttachment("image", blob, name);
+    setMediaStatus("Photo attached. The AI describes it for staff after you submit.");
   }
 
   async function handleLookup(e) {
@@ -413,7 +492,7 @@ export default function App() {
               : "Server unreachable, retrying..."}
           </span>
           {offlineOutbox.length > 0 && isOnline && (
-            <button className="btn btn-secondary btn-sm" onClick={runSync}>
+            <button className="btn btn-secondary btn-sm" onClick={() => runSync().catch(() => {})}>
               Sync {offlineOutbox.length} queued
             </button>
           )}
@@ -482,6 +561,7 @@ export default function App() {
             <textarea
               id="report-text"
               value={text}
+              maxLength={3000}
               onChange={(e) => setText(e.target.value)}
               placeholder="Describe the emergency, number of people affected, injuries, and landmarks (English, Hinglish, or Hindi)..."
             />
@@ -506,9 +586,8 @@ export default function App() {
                 type="button"
                 className={`btn btn-sm ${recording ? "btn-primary" : "btn-secondary"}`}
                 onClick={handleToggleRecording}
-                disabled={!isOnline}
               >
-                {recording ? "Stop & Transcribe" : "Record Voice"}
+                {recording ? "Stop Recording" : "Record Voice"}
               </button>
               <label className="btn btn-secondary btn-sm file-btn" style={{ margin: 0 }}>
                 Upload Audio
@@ -516,7 +595,6 @@ export default function App() {
                   type="file"
                   accept="audio/*"
                   hidden
-                  disabled={!isOnline}
                   onChange={(e) => {
                     handleAudioFile(e.target.files?.[0]);
                     e.target.value = "";
@@ -530,7 +608,6 @@ export default function App() {
                   accept="image/*"
                   capture="environment"
                   hidden
-                  disabled={!isOnline}
                   onChange={handlePhotoFile}
                 />
               </label>
@@ -548,16 +625,18 @@ export default function App() {
             {attachments.length > 0 && (
               <div className="att-list">
                 {attachments.map((att) => (
-                  <div className="att-item" key={att.attachment_id}>
-                    {att.media_type === "image" ? (
-                      <img src={att.url} alt={att.filename} className="att-thumb" />
+                  <div className="att-item" key={att.key}>
+                    {att.kind === "image" ? (
+                      <img src={att.url} alt="Attached photo" className="att-thumb" />
                     ) : (
                       <audio controls src={att.url} style={{ height: 32, maxWidth: 220 }} />
                     )}
                     <div className="meta">
-                      <strong>{att.media_type === "image" ? "Photo" : "Voice"}:</strong>{" "}
-                      {att.caption || att.transcript || att.filename}
+                      <strong>{att.kind === "image" ? "Photo" : "Voice"}</strong> {att.transcript || ""}
                     </div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => removeAttachment(att.key)}>
+                      Remove
+                    </button>
                   </div>
                 ))}
               </div>
@@ -605,12 +684,18 @@ export default function App() {
             <div className="report-item" key={item.client_id} style={{ borderColor: "#f59e0b" }}>
               <div className="row" style={{ justifyContent: "space-between" }}>
                 <strong>Offline Draft</strong>
-                <span className="urgency-badge urgency-pending">Pending Sync</span>
+                <span className="urgency-badge urgency-pending">{item.error ? "Not sent" : "Pending Sync"}</span>
               </div>
-              <p style={{ margin: "0.4rem 0" }}>{item.text}</p>
-              <div className="meta">
-                Saved locally · Will sync automatically when online
-              </div>
+              <p style={{ margin: "0.4rem 0" }}>{item.text || "(voice or photo only)"}{item.media?.length ? ` + ${item.media.length} attachment(s)` : ""}</p>
+              {item.error ? (
+                <div className="error">
+                  The server refused this report: {item.error}{" "}
+                  <button className="btn btn-secondary btn-sm" onClick={() => resolveFailed(item, true)}>Try again</button>{" "}
+                  <button className="btn btn-secondary btn-sm" onClick={() => resolveFailed(item, false)}>Discard</button>
+                </div>
+              ) : (
+                <div className="meta">Saved on this device · Will be sent automatically</div>
+              )}
             </div>
           ))}
 

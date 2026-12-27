@@ -145,7 +145,7 @@ export default function LiveMapView({ user, wsStatus }) {
     const map = L.map(mapEl.current).setView(DEFAULT_CENTER, 12);
 
     const OfflineGrid = L.GridLayer.extend({
-      createTile(coords) {
+      createTile() {
         const tile = document.createElement("canvas");
         const size = this.getTileSize();
         tile.width = size.x;
@@ -155,9 +155,6 @@ export default function LiveMapView({ user, wsStatus }) {
         ctx.fillRect(0, 0, size.x, size.y);
         ctx.strokeStyle = "#cbd5e1";
         ctx.strokeRect(0, 0, size.x, size.y);
-        ctx.fillStyle = "#64748b";
-        ctx.font = "10px monospace";
-        ctx.fillText(`z${coords.z} (${coords.x},${coords.y})`, 8, 18);
         return tile;
       },
     });
@@ -166,6 +163,7 @@ export default function LiveMapView({ user, wsStatus }) {
     const tiles = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors",
       maxZoom: 18,
+      crossOrigin: true,   // otherwise the service worker cannot store the tiles
     });
     tiles.on("tileerror", () => setTileOffline(true));
     tiles.on("tileload", () => setTileOffline(false));

@@ -1,78 +1,81 @@
-const APP_CACHE = "g1resq-app-v1";
-const TILE_CACHE = "g1resq-tiles-v1";
-const SHELL_URLS = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
+// Offline support. vite.config.js fills in the version and the file list.
+const APP_CACHE = "g1resq-app-__VERSION__";
+const TILE_CACHE = "g1resq-tiles-v2";
+const DATA_CACHE = "g1resq-data-v2";
+const PRECACHE = "__PRECACHE__";
+const MAX_TILES = 1500;
+// The server sends "Vary: Origin", which would otherwise hide saved files from us
+const ANY_ORIGIN = { ignoreVary: true };
+
+// Only data without personal details may be stored here.
+const PUBLIC_API = ["/api/map/roads", "/api/resources/hospitals", "/api/resources/ambulances"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(APP_CACHE).then((cache) => cache.addAll(SHELL_URLS)).then(() => self.skipWaiting())
+    (async () => {
+      await (await caches.open(APP_CACHE)).addAll(PRECACHE);
+      const data = await caches.open(DATA_CACHE);
+      await Promise.allSettled(PUBLIC_API.map((url) => data.add(url)));
+      await self.skipWaiting();
+    })()
   );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((k) => k !== APP_CACHE && k !== TILE_CACHE)
-          .map((k) => caches.delete(k))
-      )
-    ).then(() => self.clients.claim())
+    (async () => {
+      const keep = [APP_CACHE, TILE_CACHE, DATA_CACHE];
+      const old = (await caches.keys()).filter((k) => k.startsWith("g1resq-") && !keep.includes(k));
+      await Promise.all(old.map((k) => caches.delete(k)));
+      await self.clients.claim();
+    })()
   );
 });
+
+async function tile(request) {
+  const cache = await caches.open(TILE_CACHE);
+  const hit = await cache.match(request);
+  if (hit) return hit;
+  const resp = await fetch(request);
+  if (resp.ok) {
+    await cache.put(request, resp.clone());
+    const keys = await cache.keys();
+    if (keys.length > MAX_TILES) await Promise.all(keys.slice(0, 100).map((k) => cache.delete(k)));
+  }
+  return resp;
+}
+
+async function networkFirst(request, cacheName, key) {
+  try {
+    const resp = await fetch(request);
+    if (resp.ok) {
+      await (await caches.open(cacheName)).put(key, resp.clone());
+      return resp;
+    }
+    if (resp.status < 500) return resp;
+    return (await caches.match(key, ANY_ORIGIN)) || resp;
+  } catch (err) {
+    const hit = await caches.match(key, ANY_ORIGIN);
+    if (hit) return hit;
+    throw err;
+  }
+}
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
-
   const url = new URL(request.url);
 
-  // Cache OpenStreetMap tiles for offline reuse
-  if (url.hostname.includes("tile.openstreetmap.org")) {
-    event.respondWith(
-      caches.open(TILE_CACHE).then(async (cache) => {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        try {
-          const resp = await fetch(request);
-          if (resp.ok) cache.put(request, resp.clone());
-          return resp;
-        } catch {
-          return new Response("", { status: 504, statusText: "Offline tile" });
-        }
-      })
-    );
+  if (url.hostname.endsWith("tile.openstreetmap.org")) {
+    event.respondWith(tile(request));
+  } else if (url.origin !== self.location.origin) {
     return;
+  } else if (url.pathname.startsWith("/api/")) {
+    if (PUBLIC_API.includes(url.pathname)) event.respondWith(networkFirst(request, DATA_CACHE, url.pathname));
+    // Reports and logins always go straight to the server
+  } else if (request.mode === "navigate") {
+    event.respondWith(networkFirst(request, APP_CACHE, "/"));   // newest version first
+  } else {
+    event.respondWith(caches.match(request, ANY_ORIGIN).then((hit) => hit || fetch(request)));
   }
-
-  // Network-first for API GETs, falling back to cache
-  if (url.pathname.startsWith("/api/")) {
-    event.respondWith(
-      fetch(request)
-        .then((resp) => {
-          if (resp.ok) {
-            const copy = resp.clone();
-            caches.open(APP_CACHE).then((c) => c.put(request, copy));
-          }
-          return resp;
-        })
-        .catch(() => caches.match(request))
-    );
-    return;
-  }
-
-  // Cache-first for app shell & static assets
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request)
-        .then((resp) => {
-          if (resp.ok && url.origin === self.location.origin) {
-            const copy = resp.clone();
-            caches.open(APP_CACHE).then((c) => c.put(request, copy));
-          }
-          return resp;
-        })
-        .catch(() => caches.match("/index.html"));
-    })
-  );
 });

@@ -46,25 +46,56 @@ export async function removeOfflineReport(clientId) {
   });
 }
 
-export async function syncOfflineOutbox(submitFn) {
-  const pending = await listOfflineReports();
+let running = null;
+
+// Sends every saved report, one at a time. Only one run happens at once.
+export function syncOutbox(api) {
+  running ??= sendAll(api).finally(() => {
+    running = null;
+  });
+  return running;
+}
+
+async function sendAll({ uploadAudio, uploadPhoto, submitReport, isUnreachable }) {
   const synced = [];
-  const failed = [];
-  for (const item of pending) {
+  let unreachable = false;
+  for (const item of await listOfflineReports()) {
+    if (item.error) continue;   // refused by the server: waits for the user
     try {
-      const created = await submitFn({
-        text: item.text,
+      let text = item.text || "";
+      for (const m of item.media || []) {
+        if (!m.attachment_id) {
+          const file = new File([m.blob], m.name, { type: m.blob.type });
+          const res = await (m.kind === "audio" ? uploadAudio(file) : uploadPhoto(file));
+          m.attachment_id = res.attachment_id;
+          m.transcript = res.transcript || "";
+          await saveOfflineReport(item);   // a retry will not upload it again
+        }
+        if (m.kind === "audio" && m.transcript && !m.in_text) text = `${text} ${m.transcript}`.trim();
+      }
+      if (!text) {
+        text = (item.media || []).some((m) => m.kind === "audio")
+          ? "Voice message without recognised speech. Please listen to the recording."
+          : "Photo report without a description. Please look at the photo.";
+      }
+      const report = await submitReport({
+        text: text.slice(0, 4000),
         reporter_name: item.reporter_name,
         location_text: item.location_text,
         latitude: item.latitude,
         longitude: item.longitude,
         client_id: item.client_id,
+        attachment_ids: (item.media || []).map((m) => m.attachment_id),
       });
       await removeOfflineReport(item.client_id);
-      synced.push({ client_id: item.client_id, report: created });
+      synced.push(report);
     } catch (err) {
-      failed.push({ client_id: item.client_id, error: err.message });
+      if (isUnreachable(err)) {
+        unreachable = true;
+        break;
+      }
+      await saveOfflineReport({ ...item, error: err.message });
     }
   }
-  return { synced, failed };
+  return { synced, unreachable };
 }
