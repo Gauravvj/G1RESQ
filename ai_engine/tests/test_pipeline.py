@@ -56,7 +56,10 @@ def test_schema_sent_to_model_hides_fields_computed_in_code():
 def test_retry_with_error_feedback_then_success():
     a, b = run(["not json at all", json.dumps(GOOD)])
     assert not a.fallback_used and "retry_used" in a.notes
-    assert len(b.calls) == 2 and len(b.calls[1][0]) == 4
+    assert len(b.calls) == 2
+    first, second = b.calls[0][0], b.calls[1][0]
+    assert second[: len(first)] == first
+    assert [m["role"] for m in second[len(first):]] == ["assistant", "user"]
 
 
 def test_two_failures_use_rule_floor_in_fallback():
@@ -153,5 +156,5 @@ def test_known_gps_means_location_is_not_missing():
 def test_photo_caption_reaches_the_model_but_not_the_rules():
     b = FakeBackend([json.dumps(dict(GOOD, urgency="low", evidence=[]))])
     a = assess_report("look at this", metadata={"photo_caption": "A house on fire"}, backend=b, settings=Settings())
-    assert "A house on fire" in b.calls[0][0][1]["content"]
+    assert "A house on fire" in b.calls[0][0][-1]["content"]
     assert a.rule_urgency_floor is None
