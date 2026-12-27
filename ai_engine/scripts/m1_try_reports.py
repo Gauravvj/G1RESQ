@@ -71,7 +71,7 @@ def main():
         print(f"    injuries={a.injuries}  missing={a.missing_info}")
         print(f"    summary={a.summary}")
         print(f"    evidence={a.evidence}  unsupported={a.unsupported_evidence}")
-        print(f"    gate_flags={a.gate_flags}  auto_dispatch={a.auto_dispatch}")
+        print(f"    gate_flags={a.gate_flags}")
         print(f"    review={a.needs_human_review}  fallback={a.fallback_used}  notes={a.notes}  latency={a.latency_sec}s\n")
 
     print("=== SUMMARY ===")

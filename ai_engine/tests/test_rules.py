@@ -76,3 +76,47 @@ def test_building_collapse_is_not_reported_as_fainting():
 
 def test_person_collapsing_is_detected():
     assert check_safety("My father suddenly collapsed").floor == "high"
+
+
+@pytest.mark.parametrize(
+    "text, floor",
+    [
+        ("My dad is choking on food and turning blue", "critical"),
+        ("He was shot in the chest", "critical"),
+        ("There is a fire in my house and kids are inside", "critical"),
+        ("House is burning, flames everywhere", "high"),
+        ("Severe allergic reaction, throat closing", "critical"),
+        ("She has no heartbeat", "critical"),
+        ("My son is having a fit and shaking", "high"),
+        ("3 people dead after bus crash", "critical"),
+        ("earth shaking, walls falling", "high"),
+        ("Someone is attacking my mother with an axe", "critical"),
+        ("Bachcha kuen mein gir gaya", "critical"),
+        ("Meri maa hosh mein nahi hai", "critical"),
+        ("Current lag gaya bhai ko", "high"),
+        ("पिताजी को सीने में बहुत दर्द है", "high"),
+        ("बच्चा कुएं में गिर गया", "critical"),
+        ("साँप ने काट लिया", "high"),
+        ("बाढ़ का पानी घर में आ गया", "high"),
+        ("The fire is not under control", "high"),
+        ("Child fell into an open borewell", "critical"),
+    ],
+)
+def test_floor_found_by_audit_probes(text, floor):
+    assert check_safety(text).floor == floor, check_safety(text).red_flags
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No gas leak found, all fine",
+        "The power line does not have a live wire",
+        "He can breathe, he is not unconscious",
+        "Donate blood camp tomorrow",
+        "I am buried in work",
+        "There was a fire at the godown but it is under control now",
+        "Nobody was attacked",
+    ],
+)
+def test_calm_text_gets_no_floor(text):
+    assert check_safety(text).floor is None, check_safety(text).red_flags

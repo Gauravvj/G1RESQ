@@ -135,3 +135,23 @@ def test_reply_without_summary_field_is_valid():
     reply = {k: v for k, v in GOOD.items() if k != "summary"}
     a, _ = run([json.dumps(reply)])
     assert not a.fallback_used
+
+
+def test_pipeline_never_goes_below_the_model():
+    reply = dict(GOOD, incident_type="other", evidence=[])
+    for text in ("hello", "Small fire, put out, nobody hurt", "Everyone is safe, help has arrived"):
+        a, _ = run([json.dumps(reply)], text=text)
+        assert a.llm_urgency == "critical" and a.urgency == "critical", text
+
+
+def test_known_gps_means_location_is_not_missing():
+    reply = json.dumps(dict(GOOD, location=None))
+    a = assess_report(REPORT, metadata={"location_known": True}, backend=FakeBackend([reply]), settings=Settings())
+    assert "location" not in a.missing_info
+
+
+def test_photo_caption_reaches_the_model_but_not_the_rules():
+    b = FakeBackend([json.dumps(dict(GOOD, urgency="low", evidence=[]))])
+    a = assess_report("look at this", metadata={"photo_caption": "A house on fire"}, backend=b, settings=Settings())
+    assert "A house on fire" in b.calls[0][0][1]["content"]
+    assert a.rule_urgency_floor is None

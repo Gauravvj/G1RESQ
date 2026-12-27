@@ -1,7 +1,3 @@
-"""Settings: model name, Ollama URL, context size, timeouts.
-
-Status: placeholder. Implemented in M1.
-"""
 """Runtime settings for the AI engine.
 
 Values come from environment variables when set (names match .env.example),
@@ -34,5 +30,3 @@ def get_settings() -> Settings:
         num_predict=int(env("NUM_PREDICT", Settings.num_predict)),
         request_timeout_sec=int(env("REQUEST_TIMEOUT_SEC", Settings.request_timeout_sec)),
     )
-    
-    

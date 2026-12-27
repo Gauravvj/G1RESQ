@@ -1,4 +1,4 @@
 """G1RESQ AI engine: offline emergency report assessment.
 
-Status: placeholder. Implemented in M4.
+Entry point: g1resq_ai.pipeline.assess_report(text)
 """

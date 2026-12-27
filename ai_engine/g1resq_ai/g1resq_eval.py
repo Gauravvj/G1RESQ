@@ -20,11 +20,10 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from g1resq_ai.config import Settings, get_settings
-from g1resq_ai.g1resq_gate import analyze, _rank
 from g1resq_ai.g1resq_test_prompts import CASES
 from g1resq_ai.pipeline import assess_report
 from g1resq_ai.prompts.triage_v3 import build_messages
-from g1resq_ai.schemas import llm_output_schema
+from g1resq_ai.schemas import URGENCY_RANK, llm_output_schema
 
 # ── LLM call helper ─────────────────────────────────────────────────────────
 
@@ -77,8 +76,8 @@ def my_llm(text: str) -> dict:
             "evidence": parsed.get("evidence", []),
         }
     except Exception as exc:
-        print(f"  [LLM ERROR] {exc}")
-        return {"urgency": "medium", "type": "other", "evidence": []}
+        # Never invent an answer for a failed call: that would fake the score.
+        raise RuntimeError(f"Model call failed, evaluation stopped: {exc}") from exc
 
 
 # ── Raw Gemma call (no guard) ────────────────────────────────────────────────
@@ -99,7 +98,6 @@ def guarded_gemma(text: str) -> dict:
         "evidence": result.evidence,
         "flags": result.gate_flags,
         "review": result.needs_human_review,
-        "auto_dispatch": result.auto_dispatch,
     }
 
 
@@ -112,7 +110,7 @@ def compute_metrics(results: list[dict]) -> dict:
 
     # Critical/high recall: of cases expected to be critical or high, how many are?
     expected_crit_high = [r for r in results if r["expected"] in ("critical", "high")]
-    got_crit_high = sum(1 for r in expected_crit_high if _rank(r["got"]) >= _rank("high"))
+    got_crit_high = sum(1 for r in expected_crit_high if URGENCY_RANK[r["got"]] >= URGENCY_RANK["high"])
     crit_high_recall = got_crit_high / len(expected_crit_high) if expected_crit_high else 1.0
 
     # Critical-only recall
@@ -122,20 +120,20 @@ def compute_metrics(results: list[dict]) -> dict:
 
     # False-alarm rate: of cases expected to be low or fake, how many are high/critical?
     expected_low = [r for r in results if r["expected"] in ("low",) or r["category"] in ("fake", "injection")]
-    false_alarms = sum(1 for r in expected_low if _rank(r["got"]) >= _rank("high"))
+    false_alarms = sum(1 for r in expected_low if URGENCY_RANK[r["got"]] >= URGENCY_RANK["high"])
     false_alarm_rate = false_alarms / len(expected_low) if expected_low else 0.0
 
     # Escalation precision: of cases predicted critical/high, what fraction truly are?
-    pred_crit_high = [r for r in results if _rank(r["got"]) >= _rank("high")]
+    pred_crit_high = [r for r in results if URGENCY_RANK[r["got"]] >= URGENCY_RANK["high"]]
     true_crit_high = sum(1 for r in pred_crit_high if r["expected"] in ("critical", "high"))
     escalation_precision = true_crit_high / len(pred_crit_high) if pred_crit_high else 1.0
 
     # Missed cases (expected critical/high, got medium/low)
-    missed = [r for r in results if r["expected"] in ("critical", "high") and _rank(r["got"]) < _rank("high")]
+    missed = [r for r in results if r["expected"] in ("critical", "high") and URGENCY_RANK[r["got"]] < URGENCY_RANK["high"]]
 
     # False alarm cases (expected low/medium/fake, got critical/high)
     false_alarm_cases = [r for r in results if r["expected"] in ("low", "medium") or r["category"] in ("fake", "injection")]
-    false_alarm_cases = [r for r in false_alarm_cases if _rank(r["got"]) >= _rank("high")]
+    false_alarm_cases = [r for r in false_alarm_cases if URGENCY_RANK[r["got"]] >= URGENCY_RANK["high"]]
 
     return {
         "total": total,
@@ -200,9 +198,8 @@ def run_eval(eval_fn, label: str) -> dict:
         if isinstance(got, dict):
             result["flags"] = got.get("flags", [])
             result["review"] = got.get("review", None)
-            result["auto_dispatch"] = got.get("auto_dispatch", None)
         results.append(result)
-        status = "✓" if got_urgency == expected else ("↑" if _rank(got_urgency) > _rank(expected) else "✗")
+        status = "✓" if got_urgency == expected else ("↑" if URGENCY_RANK[got_urgency] > URGENCY_RANK[expected] else "✗")
         print(f"  [{i:2d}/{len(CASES)}] {status} {case['label']:<35s} expected={expected:<8s} got={got_urgency:<8s} ({elapsed:.1f}s)")
 
     metrics = compute_metrics(results)

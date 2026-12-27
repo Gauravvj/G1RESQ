@@ -84,8 +84,16 @@ def compute_metrics(rows: list[dict]) -> dict:
     unsupported = sum(1 for r in rows if r["unsupported_evidence"])
     latencies = [r["latency_sec"] for r in rows if r["latency_sec"] is not None]
 
+    with_llm = [r for r in rows if r.get("llm_urgency")]
+    model_only = sum(1 for r in with_llm if r["llm_urgency"] == r["expected_urgency"])
+    lowered = [
+        r["id"] for r in with_llm if URGENCY_RANK[r["got_urgency"]] < URGENCY_RANK[r["llm_urgency"]]
+    ]
+
     return {
         "total": total,
+        "model_only_urgency_accuracy": model_only / len(with_llm) if with_llm else 0.0,
+        "lowered_below_model": lowered,   # must always be empty
         "urgency_accuracy": urgency_correct / total,
         "type_accuracy": type_correct / total,
         "crit_high_recall": crit_high_recall,
@@ -121,7 +129,6 @@ def evaluate(
             "got_type": res.incident_type,
             "gate_flags": res.gate_flags,
             "red_flags": res.red_flags,
-            "auto_dispatch": res.auto_dispatch,
             "needs_human_review": res.needs_human_review,
             "fallback_used": res.fallback_used,
             "unsupported_evidence": res.unsupported_evidence,
@@ -151,6 +158,8 @@ def print_report(metrics: dict) -> None:
     print("=" * 68)
     print(f"  Cases evaluated:       {metrics['total']}")
     print(f"  Urgency accuracy:      {metrics['urgency_accuracy']:.1%}")
+    print(f"  (model alone):         {metrics['model_only_urgency_accuracy']:.1%}")
+    print(f"  Lowered below model:   {metrics['lowered_below_model'] or 'none'}")
     print(f"  Type accuracy:         {metrics['type_accuracy']:.1%}")
     print(f"  Critical/High recall:  {metrics['crit_high_recall']:.1%}")
     print(f"  Critical-only recall:  {metrics['crit_recall']:.1%}")
@@ -182,10 +191,16 @@ def main() -> None:
     parser.add_argument(
         "--out",
         type=Path,
-        default=AI_ENGINE_DIR / "results" / "eval_v0.json",
+        default=None,
+        help="Default: results/eval_<gold file name>.json (never overwritten by --fake).",
     )
     args = parser.parse_args()
+    if args.out is None:
+        prefix = "eval_fake" if args.fake else "eval"
+        args.out = AI_ENGINE_DIR / "results" / f"{prefix}_{args.gold.stem}.json"
 
+    # Hindi text crashes print() on a default Windows console otherwise
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     cases = load_gold(args.gold)
     if args.limit > 0:
         cases = cases[: args.limit]

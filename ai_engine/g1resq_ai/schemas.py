@@ -97,7 +97,6 @@ class IncidentAssessment(BaseModel):
     fallback_used: bool = False
     notes: list[str] = Field(default_factory=list)
     gate_flags: list[str] = Field(default_factory=list)
-    auto_dispatch: bool = False
     llm_model: str = ""
     prompt_version: str = ""
     latency_sec: Optional[float] = None

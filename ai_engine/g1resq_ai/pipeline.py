@@ -1,8 +1,8 @@
 """assess_report(): the single function the rest of G1RESQ will call.
 
-Flow: gate pre-filter (instant) -> safety rules (instant) -> LLM (on cleaned
-text) -> validate (+1 retry) -> evidence check -> reconcile urgency =
-max(LLM, rule floor, gate floor) -> gate post-guard -> compute missing info.
+Flow: screening + safety rules (instant) -> LLM (on cleaned text) -> validate
+(+1 retry) -> evidence check -> urgency = max(LLM, rule floor) -> missing info.
+Nothing after the LLM can lower the urgency.
 """
 import time
 from typing import Optional
@@ -10,17 +10,17 @@ from typing import Optional
 from .backends.base import LLMBackend, LLMBackendError
 from .backends.ollama_backend import OllamaBackend
 from .config import Settings, get_settings
-from .g1resq_gate import PreGateResult, post_guard, pre_gate, max_urgency as gate_max_urgency
+from .g1resq_gate import post_guard, pre_gate
 from .parsing import ParseError, check_evidence, parse_assessment
 from .prompts.triage_v3 import PROMPT_VERSION, build_messages, build_retry_message
 from .safety.rules import check_safety
-from .schemas import IncidentAssessment, LLMAssessment, llm_output_schema, max_urgency
+from .schemas import IncidentAssessment, LLMAssessment, llm_output_schema
 
 
-def compute_missing_info(a: LLMAssessment) -> list[str]:
+def compute_missing_info(a: LLMAssessment, location_known: bool = False) -> list[str]:
     """Missing information is derived from the extracted fields, not asked of the LLM."""
     missing: list[str] = []
-    if not a.location:
+    if not a.location and not location_known:
         missing.append("location")
     if a.people_affected is None:
         missing.append("number_of_people")
@@ -43,12 +43,13 @@ def build_summary(a: LLMAssessment) -> str:
 
 def assess_report(
     text: str,
-    metadata: Optional[dict] = None,   # reserved: language, GPS, timestamp (later phases)
+    metadata: Optional[dict] = None,   # location_known: bool, photo_caption: str
     backend: Optional[LLMBackend] = None,
     settings: Optional[Settings] = None,
 ) -> IncidentAssessment:
     settings = settings or get_settings()
     backend = backend or OllamaBackend(settings)
+    meta = metadata or {}
 
     clean = " ".join(text.split())
     if not clean:
@@ -59,19 +60,21 @@ def assess_report(
 
     # The LLM receives the CLEANED text (injection stripped), truncated
     report = gate_pre.cleaned_text[: settings.max_report_chars]
-    # Safety rules read the FULL original text
+    caption = " ".join(str(meta.get("photo_caption") or "").split())[:400]
+    if caption:
+        report += f"\n(Attached photo, described by software: {caption})"
+    # Safety rules read the FULL original text, and only the citizen's words
     safety = check_safety(clean)
 
     started = time.perf_counter()
     model_name = getattr(backend, "name", "")
 
     def fallback(reason: str) -> IncidentAssessment:
-        combined_floor = max_urgency(safety.floor, gate_pre.floor)
         fb = IncidentAssessment.fallback(
-            clean, reason, rule_floor=combined_floor,
-            red_flags=safety.red_flags + [f for f in gate_pre.flags if f not in safety.red_flags],
+            clean, reason, rule_floor=safety.floor, red_flags=safety.red_flags,
             llm_model=model_name, prompt_version=PROMPT_VERSION,
         )
+        fb.gate_flags = gate_pre.flags
         fb.latency_sec = round(time.perf_counter() - started, 2)
         return fb
 
@@ -108,26 +111,10 @@ def assess_report(
     if not supported:
         notes.append("no verifiable evidence")
 
-    # Combine rule floor from both safety rules and gate rules
-    combined_rule_floor = max_urgency(safety.floor, gate_pre.floor)
-
-    # Pre-reconcile: LLM can never go below the rule floor
-    pre_urgency = max_urgency(parsed.urgency, combined_rule_floor)
-    if pre_urgency != parsed.urgency:
-        notes.append(f"urgency raised by safety rules: {parsed.urgency} -> {pre_urgency}")
-
-    # ── Gate post-guard: cap urgency for resolved/nonsense/fake ──────────
-    gate_post = post_guard(clean, pre_urgency, combined_rule_floor, gate_pre)
-
+    gate_post = post_guard(clean, parsed.urgency, safety.floor, gate_pre)
     final_urgency = gate_post.urgency
-    if final_urgency != pre_urgency:
-        notes.append(f"urgency adjusted by gate: {pre_urgency} -> {final_urgency}")
-
-    # Merge gate flags into notes
-    gate_flag_notes = [f for f in gate_post.flags if f.startswith(("capped:", "floor_enforced:", "gate_rule:", "injection:", "nonsense:"))]
-    for f in gate_flag_notes:
-        if f not in notes:
-            notes.append(f)
+    if final_urgency != parsed.urgency:
+        notes.append(f"urgency raised by safety rules: {parsed.urgency} -> {final_urgency}")
 
     needs_review = (
         gate_post.review
@@ -142,12 +129,12 @@ def assess_report(
         incident_type=parsed.incident_type,
         urgency=final_urgency,
         llm_urgency=parsed.urgency,
-        rule_urgency_floor=combined_rule_floor,
+        rule_urgency_floor=safety.floor,
         red_flags=safety.red_flags,
         people_affected=parsed.people_affected,
         injuries=parsed.injuries,
         location=parsed.location,
-        missing_info=compute_missing_info(parsed),
+        missing_info=compute_missing_info(parsed, bool(meta.get("location_known"))),
         summary=build_summary(parsed),
         evidence=supported,
         unsupported_evidence=unsupported,
@@ -157,7 +144,5 @@ def assess_report(
         llm_model=model_name,
         prompt_version=PROMPT_VERSION,
         latency_sec=round(time.perf_counter() - started, 2),
-        # Gate fields merged into the result
         gate_flags=gate_post.flags,
-        auto_dispatch=gate_post.auto_dispatch,
     )

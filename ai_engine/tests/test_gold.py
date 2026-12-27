@@ -1,5 +1,5 @@
 """Tests for gold dataset validation and evaluation harness metrics."""
-from evaluation.gold import load_gold, summarize_gold
+from evaluation.gold import DEFAULT_GOLD_PATH, load_gold, summarize_gold
 from evaluation.run_eval import _FakeEvalBackend, compute_metrics, evaluate
 
 
@@ -32,3 +32,9 @@ def test_compute_metrics_identifies_missed_and_false_alarms():
     assert m["false_alarm_rate"] == 1.0
     assert len(m["missed"]) == 1
     assert len(m["false_alarms"]) == 1
+
+
+def test_heldout_set_is_valid_and_separate_from_gold():
+    heldout = load_gold(DEFAULT_GOLD_PATH.with_name("heldout_v1.jsonl"))
+    assert len(heldout) == 40
+    assert not {c.text.lower() for c in heldout} & {c.text.lower() for c in load_gold()}
