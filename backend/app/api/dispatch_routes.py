@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from ..auth import require_roles
-from ..db import get_connection, row_to_report_dict, utc_now
+from ..db import get_connection, public_report, row_to_report_dict, utc_now
 
 router = APIRouter(prefix="/api", tags=["dispatch"])
 
@@ -89,7 +89,10 @@ def list_ambulances(request: Request):
 
 
 @router.get("/dispatch/active")
-def list_dispatches(request: Request):
+def list_dispatches(
+    request: Request,
+    staff: dict = Depends(require_roles("responder", "coordinator")),
+):
     conn = get_connection(request.app.state.db_path)
     try:
         rows = conn.execute("SELECT * FROM dispatches ORDER BY created_at DESC").fetchall()
@@ -234,7 +237,9 @@ async def book_dispatch(
     finally:
         conn.close()
 
-    await request.app.state.ws_manager.broadcast("report.updated", updated_rep)
+    await request.app.state.ws_manager.broadcast(
+        "report.updated", updated_rep, body.report_id, public_report(updated_rep)
+    )
     await request.app.state.ws_manager.broadcast("dispatch.updated", dsp_row)
     return {"simulated": True, "dispatch": dsp_row, "report": updated_rep}
 

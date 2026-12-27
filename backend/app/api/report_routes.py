@@ -8,8 +8,10 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from ..auth import get_optional_user, require_roles
-from ..db import get_connection, row_to_report_dict, utc_now
+from g1resq_ai.safety.rules import check_safety
+
+from ..auth import get_current_user, get_optional_user, is_staff, require_roles
+from ..db import attachments_for, get_connection, public_report, row_to_report_dict, utc_now
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -17,9 +19,9 @@ URGENCY_SQL_ORDER = """
 CASE urgency
     WHEN 'critical' THEN 0
     WHEN 'high' THEN 1
-    WHEN 'medium' THEN 2
-    WHEN 'low' THEN 3
-    ELSE 4
+    WHEN 'medium' THEN 3
+    WHEN 'low' THEN 4
+    ELSE 2  -- not assessed yet: could be serious, so never at the bottom
 END
 """
 
@@ -37,9 +39,17 @@ class CreateReportRequest(BaseModel):
 class TriageOverrideRequest(BaseModel):
     urgency: Optional[Literal["critical", "high", "medium", "low"]] = None
     incident_type: Optional[Literal["fire", "flood", "earthquake", "accident", "medical", "other"]] = None
-    status: Optional[Literal["pending_ai", "triaged", "in_progress", "dispatched", "resolved"]] = None
+    status: Optional[Literal["triaged", "in_progress", "dispatched", "resolved"]] = None
     override_notes: Optional[str] = Field(default=None, max_length=500)
     needs_human_review: Optional[bool] = None
+
+
+def _link_attachments(conn, report_id: str, attachment_ids: list[str]) -> None:
+    for att_id in attachment_ids:
+        conn.execute(
+            "UPDATE attachments SET report_id = ? WHERE id = ? AND report_id IS NULL",
+            (report_id, att_id),
+        )
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -60,10 +70,17 @@ async def create_report(
                 "SELECT * FROM reports WHERE client_id = ?", (body.client_id,)
             ).fetchone()
             if existing is not None:
-                return row_to_report_dict(existing)
+                _link_attachments(conn, existing["id"], body.attachment_ids)
+                conn.commit()
+                return {
+                    **public_report(row_to_report_dict(existing)),
+                    "attachments": attachments_for(conn, existing["id"]),
+                }
 
         report_id = f"rep_{secrets.token_hex(6)}"
         now = utc_now()
+        # Safety rules are instant: staff see red flags before the model answers.
+        safety = check_safety(text)
         reporter_id = user["id"] if user else None
         reporter_name = (
             (body.reporter_name or "").strip()
@@ -74,8 +91,8 @@ async def create_report(
             INSERT INTO reports (
                 id, client_id, reporter_id, reporter_name, text,
                 latitude, longitude, location_text, status, ai_status,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_ai', 'queued', ?, ?)
+                urgency, rule_floor, red_flags_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_ai', 'queued', ?, ?, ?, ?, ?)
             """,
             (
                 report_id,
@@ -85,7 +102,10 @@ async def create_report(
                 text,
                 body.latitude,
                 body.longitude,
-                body.location_text,
+                (body.location_text or "").strip() or None,
+                safety.floor,
+                safety.floor,
+                json.dumps(safety.red_flags, ensure_ascii=False),
                 now,
                 now,
             ),
@@ -100,38 +120,16 @@ async def create_report(
                 now,
             ),
         )
-        attachments = []
-        if body.attachment_ids:
-            for att_id in body.attachment_ids:
-                conn.execute(
-                    "UPDATE attachments SET report_id = ? WHERE id = ? AND report_id IS NULL",
-                    (report_id, att_id),
-                )
-            att_rows = conn.execute(
-                "SELECT id, media_type, filename, transcript_or_caption, created_at FROM attachments WHERE report_id = ? ORDER BY created_at ASC",
-                (report_id,),
-            ).fetchall()
-            attachments = [
-                {
-                    "id": a["id"],
-                    "media_type": a["media_type"],
-                    "filename": a["filename"],
-                    "transcript_or_caption": a["transcript_or_caption"],
-                    "url": f"/api/media/{a['id']}",
-                    "created_at": a["created_at"],
-                }
-                for a in att_rows
-            ]
+        _link_attachments(conn, report_id, body.attachment_ids)
         conn.commit()
         row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
-        payload = row_to_report_dict(row)
-        payload["attachments"] = attachments
+        payload = {**row_to_report_dict(row), "attachments": attachments_for(conn, report_id)}
     finally:
         conn.close()
 
-    await request.app.state.ai_worker.enqueue(report_id)
+    request.app.state.ai_worker.enqueue(report_id, safety.floor)
     await request.app.state.ws_manager.broadcast("report.created", payload)
-    return payload
+    return {**public_report(payload), "attachments": payload["attachments"]}
 
 
 @router.get("")
@@ -139,15 +137,15 @@ def list_reports(
     request: Request,
     status_filter: Optional[str] = None,
     urgency_filter: Optional[str] = None,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: dict = Depends(get_current_user),
 ):
     conn = get_connection(request.app.state.db_path)
     try:
         clauses: list[str] = []
         params: list = []
 
-        # Citizens see only their own reports if authenticated; staff see all
-        if user and user["role"] == "citizen":
+        # Staff see everything, citizens only their own reports
+        if not is_staff(user):
             clauses.append("reporter_id = ?")
             params.append(user["id"])
 
@@ -161,13 +159,19 @@ def list_reports(
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         query = f"SELECT * FROM reports {where} ORDER BY {URGENCY_SQL_ORDER}, created_at DESC"
         rows = conn.execute(query, params).fetchall()
-        return [row_to_report_dict(r) for r in rows]
+        reports = [row_to_report_dict(r) for r in rows]
+        return reports if is_staff(user) else [public_report(r) for r in reports]
     finally:
         conn.close()
 
 
 @router.get("/{report_id}")
-def get_report(report_id: str, request: Request):
+def get_report(
+    report_id: str,
+    request: Request,
+    user: Optional[dict] = Depends(get_optional_user),
+):
+    """Staff get everything. Anyone else who has the ID can follow its status only."""
     conn = get_connection(request.app.state.db_path)
     try:
         row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
@@ -177,22 +181,9 @@ def get_report(report_id: str, request: Request):
             "SELECT actor_id, actor_role, action, details_json, created_at FROM triage_audit WHERE report_id = ? ORDER BY id ASC",
             (report_id,),
         ).fetchall()
-        att_rows = conn.execute(
-            "SELECT id, media_type, filename, transcript_or_caption, created_at FROM attachments WHERE report_id = ? ORDER BY created_at ASC",
-            (report_id,),
-        ).fetchall()
-        data = row_to_report_dict(row)
-        data["attachments"] = [
-            {
-                "id": a["id"],
-                "media_type": a["media_type"],
-                "filename": a["filename"],
-                "transcript_or_caption": a["transcript_or_caption"],
-                "url": f"/api/media/{a['id']}",
-                "created_at": a["created_at"],
-            }
-            for a in att_rows
-        ]
+        data = {**row_to_report_dict(row), "attachments": attachments_for(conn, report_id)}
+        if not is_staff(user):
+            return {**public_report(data), "attachments": data["attachments"]}
         data["audit"] = [
             {
                 "actor_id": a["actor_id"],
@@ -221,37 +212,29 @@ async def override_triage(
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
 
-        updates: list[str] = ["human_overridden = 1", "override_by = ?", "updated_at = ?"]
+        changes = body.model_dump(exclude_none=True)
+        if not changes:
+            raise HTTPException(status_code=422, detail="Nothing to change")
+
         now = utc_now()
-        params: list = [staff["username"], now]
-        changes: dict = {}
+        # Remember what a human decided, so the AI never overwrites it. Adding a
+        # note or moving the status is not an override of the AI's urgency.
+        human_fields = set(json.loads(row["human_fields_json"]))
+        human_fields |= changes.keys() & {"urgency", "incident_type", "needs_human_review"}
+        is_override = bool(changes.keys() & {"urgency", "incident_type"})
 
-        if body.urgency is not None:
-            updates.append("urgency = ?")
-            params.append(body.urgency)
-            changes["urgency"] = body.urgency
-        if body.incident_type is not None:
-            updates.append("incident_type = ?")
-            params.append(body.incident_type)
-            changes["incident_type"] = body.incident_type
-        if body.status is not None:
-            updates.append("status = ?")
-            params.append(body.status)
-            changes["status"] = body.status
-        if body.override_notes is not None:
-            updates.append("override_notes = ?")
-            params.append(body.override_notes)
-            changes["override_notes"] = body.override_notes
-        if body.needs_human_review is not None:
-            updates.append("needs_human_review = ?")
-            params.append(1 if body.needs_human_review else 0)
-            changes["needs_human_review"] = body.needs_human_review
-
-        params.append(report_id)
-        conn.execute(f"UPDATE reports SET {', '.join(updates)} WHERE id = ?", params)
+        values = {**changes, "human_fields_json": json.dumps(sorted(human_fields)), "updated_at": now}
+        if is_override:
+            values.update(human_overridden=1, override_by=staff["username"])
+        assignments = ", ".join(f"{k} = ?" for k in values)   # keys come from the model above
+        conn.execute(f"UPDATE reports SET {assignments} WHERE id = ?", (*values.values(), report_id))
         conn.execute(
-            "INSERT INTO triage_audit (report_id, actor_id, actor_role, action, details_json, created_at) VALUES (?, ?, ?, 'human_override', ?, ?)",
-            (report_id, staff["id"], staff["role"], json.dumps(changes), now),
+            "INSERT INTO triage_audit (report_id, actor_id, actor_role, action, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                report_id, staff["id"], staff["role"],
+                "human_override" if is_override else "staff_update",
+                json.dumps(changes, ensure_ascii=False), now,
+            ),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
@@ -259,5 +242,7 @@ async def override_triage(
     finally:
         conn.close()
 
-    await request.app.state.ws_manager.broadcast("report.updated", payload)
+    await request.app.state.ws_manager.broadcast(
+        "report.updated", payload, report_id, public_report(payload)
+    )
     return payload

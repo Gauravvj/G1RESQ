@@ -1,18 +1,21 @@
 """FastAPI entry point for G1RESQ backend."""
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from .api.auth_routes import router as auth_router
 from .api.dispatch_routes import router as dispatch_router
 from .api.media_routes import router as media_router
 from .api.report_routes import router as report_router
-from .config import BackendSettings
+from .auth import is_staff, user_from_token
+from .config import BackendSettings, resolve_secret_key
 from .db import init_db
 from .media import analyze_photo_local, transcribe_audio_local
 from .queue import AIQueueWorker
@@ -28,11 +31,14 @@ def create_app(
     settings = BackendSettings()
     resolved_db = db_path or settings.db_path
     ws_manager = ConnectionManager()
-    ai_worker = AIQueueWorker(resolved_db, ws_manager, assessor_fn=assessor_fn)
+    ai_worker = AIQueueWorker(
+        resolved_db, ws_manager, assessor_fn=assessor_fn, retry_sec=settings.ai_retry_sec
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        init_db(resolved_db)
+        app.state.secret_key = resolve_secret_key(settings, resolved_db)
+        init_db(resolved_db, demo_users=settings.demo_users)
         ai_worker.start()
         try:
             yield
@@ -49,8 +55,8 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        # Only the Vite dev server runs on another origin.
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -69,12 +75,25 @@ def create_app(
 
     @app.websocket("/ws/reports")
     async def reports_ws(ws: WebSocket):
-        await ws_manager.connect(ws)
+        client = await ws_manager.connect(ws)
         try:
             while True:
-                await ws.receive_text()
+                try:
+                    msg = json.loads(await ws.receive_text())
+                    watch, token = msg.get("watch") or [], msg.get("token") or ""
+                    client.watch = {str(i) for i in watch[:50]}
+                    client.staff = is_staff(user_from_token(app, token)) if token else False
+                except (ValueError, AttributeError, TypeError, HTTPException):
+                    client.staff = False
+                await ws.send_json({"event": "ready", "data": {"staff": client.staff}})
         except WebSocketDisconnect:
-            ws_manager.disconnect(ws)
+            pass
+        finally:
+            ws_manager.disconnect(client)
+
+    # Serve the built website from the same address (after `npm run build`).
+    if (settings.frontend_dist / "index.html").exists():
+        app.mount("/", StaticFiles(directory=settings.frontend_dist, html=True), name="web")
 
     return app
 

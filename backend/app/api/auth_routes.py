@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import secrets
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from ..auth import create_token, get_current_user
+from ..auth import create_token, get_current_user, get_optional_user
 from ..db import get_connection, hash_password, utc_now, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -15,7 +15,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=50)
-    password: str = Field(min_length=4, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
     full_name: str = Field(default="", max_length=100)
     role: Literal["citizen", "responder", "coordinator"] = "citizen"
 
@@ -26,7 +26,17 @@ class LoginRequest(BaseModel):
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-def register(body: RegisterRequest, request: Request):
+def register(
+    body: RegisterRequest,
+    request: Request,
+    creator: Optional[dict] = Depends(get_optional_user),
+):
+    """Anyone can register as a citizen. Only a coordinator can create staff accounts."""
+    if body.role != "citizen" and (creator is None or creator["role"] != "coordinator"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a coordinator can create staff accounts",
+        )
     conn = get_connection(request.app.state.db_path)
     try:
         existing = conn.execute(
@@ -53,7 +63,7 @@ def register(body: RegisterRequest, request: Request):
         conn.close()
 
     settings = request.app.state.settings
-    token = create_token(user_id, body.username.strip(), body.role, settings.secret_key, settings.token_ttl_sec)
+    token = create_token(user_id, body.username.strip(), body.role, request.app.state.secret_key, settings.token_ttl_sec)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -81,7 +91,7 @@ def login(body: LoginRequest, request: Request):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     settings = request.app.state.settings
-    token = create_token(row["id"], row["username"], row["role"], settings.secret_key, settings.token_ttl_sec)
+    token = create_token(row["id"], row["username"], row["role"], request.app.state.secret_key, settings.token_ttl_sec)
     return {
         "access_token": token,
         "token_type": "bearer",

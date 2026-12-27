@@ -39,7 +39,32 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def init_db(db_path: Path) -> None:
+# Columns added after the first release: (table, column, definition)
+_ADDED_COLUMNS = [
+    ("reports", "ai_error", "TEXT"),
+    ("reports", "ai_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("reports", "human_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+]
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Upgrade an existing database in place, keeping its data."""
+    for table, column, definition in _ADDED_COLUMNS:
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column in existing:
+            continue
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        if column == "human_fields_json":
+            conn.execute(
+                "UPDATE reports SET human_fields_json = '[\"urgency\", \"incident_type\"]' WHERE human_overridden = 1"
+            )
+            # Older versions could leave a finished report stuck in 'pending_ai'.
+            conn.execute(
+                "UPDATE reports SET status = 'triaged' WHERE status = 'pending_ai' AND ai_status IN ('done', 'failed')"
+            )
+
+
+def init_db(db_path: Path, demo_users: bool = True) -> None:
     conn = get_connection(db_path)
     try:
         conn.executescript(
@@ -152,17 +177,18 @@ def init_db(db_path: Path) -> None:
             );
             """
         )
+        _migrate(conn)
         count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        if count == 0:
+        if count == 0 and demo_users:
             now = utc_now()
-            demo_users = [
+            demo_rows = [
                 ("usr_citizen1", "citizen1", hash_password("citizen123"), "citizen", "Demo Citizen", now),
                 ("usr_responder1", "responder1", hash_password("responder123"), "responder", "Demo Responder", now),
                 ("usr_coord1", "coordinator1", hash_password("coord123"), "coordinator", "Demo Coordinator", now),
             ]
             conn.executemany(
                 "INSERT INTO users (id, username, password_hash, role, full_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                demo_users,
+                demo_rows,
             )
 
         if conn.execute("SELECT COUNT(*) FROM hospitals").fetchone()[0] == 0:
@@ -225,6 +251,27 @@ def row_to_report_dict(row: sqlite3.Row) -> dict[str, Any]:
         "override_by": d["override_by"],
         "override_notes": d["override_notes"],
         "ai_latency_sec": d["ai_latency_sec"],
+        "ai_error": d["ai_error"],
         "created_at": d["created_at"],
         "updated_at": d["updated_at"],
     }
+
+
+_PUBLIC_FIELDS = (
+    "id", "client_id", "text", "latitude", "longitude", "location_text", "status", "ai_status",
+    "urgency", "incident_type", "summary", "red_flags", "missing_info",
+    "needs_human_review", "human_overridden", "created_at", "updated_at",
+)
+
+
+def public_report(report: dict[str, Any]) -> dict[str, Any]:
+    """What someone who only holds the report ID may see: no reporter, notes or audit trail."""
+    return {k: report[k] for k in _PUBLIC_FIELDS}
+
+
+def attachments_for(conn: sqlite3.Connection, report_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, media_type, filename, transcript_or_caption, created_at FROM attachments WHERE report_id = ? ORDER BY created_at ASC",
+        (report_id,),
+    ).fetchall()
+    return [{**dict(r), "url": f"/api/media/{r['id']}"} for r in rows]

@@ -42,7 +42,6 @@ def _fake_assessor(text: str) -> IncidentAssessment:
         fallback_used=False,
         notes=[],
         gate_flags=[],
-        auto_dispatch=urgency == "critical",
         llm_model="fake-test",
         prompt_version="triage_v3",
         latency_sec=0.01,
@@ -62,6 +61,11 @@ def _wait_ai_done(client: TestClient, report_id: str, timeout: float = 3.0) -> d
             return data
         time.sleep(0.05)
     raise AssertionError(f"Report {report_id} did not finish AI processing")
+
+
+def _auth(client: TestClient, username: str = "responder1", password: str = "responder123") -> dict:
+    r = client.post("/api/auth/login", json={"username": username, "password": password})
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
 def test_health_and_demo_login(tmp_path: Path):
@@ -139,7 +143,9 @@ def test_human_override_requires_staff_and_writes_audit(tmp_path: Path):
         assert body["status"] == "resolved"
         assert body["human_overridden"] is True
 
-        detail = client.get(f"/api/reports/{rep['id']}").json()
+        detail = client.get(
+            f"/api/reports/{rep['id']}", headers={"Authorization": f"Bearer {resp_token}"}
+        ).json()
         actions = [a["action"] for a in detail["audit"]]
         assert "submitted" in actions and "ai_triaged" in actions and "human_override" in actions
 
@@ -147,6 +153,8 @@ def test_human_override_requires_staff_and_writes_audit(tmp_path: Path):
 def test_websocket_broadcasts_on_create_and_ai_done(tmp_path: Path):
     with _make_client(tmp_path) as client:
         with client.websocket_connect("/ws/reports") as ws:
+            ws.send_json({"token": _auth(client)["Authorization"].split()[1]})
+            assert ws.receive_json() == {"event": "ready", "data": {"staff": True}}
             created = client.post("/api/reports", json={"text": "Father not breathing"}).json()
             msg1 = ws.receive_json()
             assert msg1["event"] == "report.created"

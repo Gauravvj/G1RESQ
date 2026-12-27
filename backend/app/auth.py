@@ -43,8 +43,8 @@ def decode_token(token: str, secret: str) -> dict:
     except ValueError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
 
-    expected_sig = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
     try:
+        expected_sig = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
         actual_sig = _b64decode(sig_b64)
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token signature")
@@ -58,15 +58,25 @@ def decode_token(token: str, secret: str) -> dict:
     return payload
 
 
+STAFF_ROLES = ("responder", "coordinator")
+
+
+def is_staff(user: Optional[dict]) -> bool:
+    return bool(user) and user["role"] in STAFF_ROLES
+
+
 def get_optional_user(
     request: Request,
     creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ) -> Optional[dict]:
     if creds is None:
         return None
-    settings = request.app.state.settings
-    payload = decode_token(creds.credentials, settings.secret_key)
-    conn = get_connection(request.app.state.db_path)
+    return user_from_token(request.app, creds.credentials)
+
+
+def user_from_token(app, token: str) -> dict:
+    payload = decode_token(token, app.state.secret_key)
+    conn = get_connection(app.state.db_path)
     try:
         row = conn.execute(
             "SELECT id, username, role, full_name FROM users WHERE id = ?",
