@@ -16,6 +16,8 @@ class BackendSettings:
     token_ttl_sec: int = int(os.environ.get("G1RESQ_TOKEN_TTL_SEC", "86400"))
     # How often failed AI assessments are tried again (Ollama may have been down).
     ai_retry_sec: float = float(os.environ.get("G1RESQ_AI_RETRY_SEC", "30"))
+    # Simulated ambulances move by themselves every few seconds (0 = only by button).
+    sim_tick_sec: float = float(os.environ.get("G1RESQ_SIM_TICK_SEC", "5"))
     # Demo logins have public passwords. Set to 0 before any real use.
     demo_users: bool = os.environ.get("G1RESQ_DEMO_USERS", "1") != "0"
     frontend_dist: Path = Path(

@@ -44,6 +44,9 @@ _ADDED_COLUMNS = [
     ("reports", "ai_error", "TEXT"),
     ("reports", "ai_attempts", "INTEGER NOT NULL DEFAULT 0"),
     ("reports", "human_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("dispatches", "incident_index", "INTEGER NOT NULL DEFAULT 4"),   # old routes had 9 points
+    ("dispatches", "eta_incident_min", "INTEGER"),
+    ("dispatches", "route_type", "TEXT NOT NULL DEFAULT 'straight_line'"),
 ]
 
 
@@ -275,3 +278,23 @@ def attachments_for(conn: sqlite3.Connection, report_id: str) -> list[dict[str, 
         (report_id,),
     ).fetchall()
     return [{**dict(r), "url": f"/api/media/{r['id']}"} for r in rows]
+
+
+def dispatch_for(conn: sqlite3.Connection, report_id: str) -> Optional[dict[str, Any]]:
+    """The latest ambulance trip for a report, as shown to the citizen."""
+    row = conn.execute(
+        """
+        SELECT d.*, a.callsign FROM dispatches d JOIN ambulances a ON a.id = d.ambulance_id
+        WHERE d.report_id = ? ORDER BY d.created_at DESC LIMIT 1
+        """,
+        (report_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    left = max(0.0, 1 - row["step_index"] / max(1, row["incident_index"]))
+    return {
+        "ambulance": row["callsign"],
+        "status": row["status"],
+        "eta_min": round((row["eta_incident_min"] or row["eta_min"]) * left),
+        "simulated": bool(row["is_simulated"]),
+    }

@@ -1,57 +1,70 @@
-"""Simulated ambulance, hospital bed availability, route suggestion, and dispatch tracking."""
+"""Simulated ambulances and hospitals, offline road routes, and dispatch tracking."""
 from __future__ import annotations
 
+import asyncio
 import json
-import math
+import logging
 import secrets
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
 
 from ..auth import require_roles
-from ..db import get_connection, public_report, row_to_report_dict, utc_now
+from ..db import dispatch_for, get_connection, public_report, row_to_report_dict, utc_now
+from ..routing import ROADS_FILE, haversine_km, plan_trip
 
+log = logging.getLogger("g1resq.dispatch")
 router = APIRouter(prefix="/api", tags=["dispatch"])
 
-# Default coordinates if a report has no GPS attached (central demo area)
-DEFAULT_INCIDENT_LAT = 28.6139
-DEFAULT_INCIDENT_LNG = 77.2090
+FINISHED = "arrived_hospital"
 
 
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+def _report_coords(report_row) -> tuple[float, float]:
+    """Never guess a location: an ambulance sent to a made-up place is worse than an error."""
+    if report_row["latitude"] is None or report_row["longitude"] is None:
+        raise HTTPException(
+            status_code=422,
+            detail="This report has no location. Set it on the map before booking.",
+        )
+    return float(report_row["latitude"]), float(report_row["longitude"])
 
 
-def build_route_points(
-    amb_lat: float,
-    amb_lng: float,
-    inc_lat: float,
-    inc_lng: float,
-    hosp_lat: float,
-    hosp_lng: float,
-    steps_per_leg: int = 4,
-) -> list[list[float]]:
-    """Interpolate a smooth multi-step route: ambulance -> incident -> hospital."""
-    pts: list[list[float]] = []
-    for i in range(steps_per_leg):
-        t = i / steps_per_leg
-        pts.append([round(amb_lat + (inc_lat - amb_lat) * t, 6), round(amb_lng + (inc_lng - amb_lng) * t, 6)])
-    for i in range(steps_per_leg + 1):
-        t = i / steps_per_leg
-        pts.append([round(inc_lat + (hosp_lat - inc_lat) * t, 6), round(inc_lng + (hosp_lng - inc_lng) * t, 6)])
-    return pts
+def _pick_and_plan(conn, rep, ambulance_id: Optional[str] = None, hospital_id: Optional[str] = None):
+    """Nearest free ambulance and nearest hospital with a bed, unless staff chose others."""
+    lat, lng = _report_coords(rep)
+
+    def nearest(rows):
+        return min(rows, key=lambda r: haversine_km(r["latitude"], r["longitude"], lat, lng))
+
+    ambs = conn.execute("SELECT * FROM ambulances WHERE status = 'available'").fetchall()
+    hosps = conn.execute("SELECT * FROM hospitals WHERE available_beds > 0").fetchall()
+    if ambulance_id:
+        ambs = [a for a in ambs if a["id"] == ambulance_id]
+    if hospital_id:
+        hosps = [h for h in hosps if h["id"] == hospital_id]
+    if not ambs:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Selected ambulance is not available" if ambulance_id else "No simulated ambulances available")
+    if not hosps:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Selected hospital has no available beds" if hospital_id else "No simulated hospitals with available beds")
+    amb, hosp = nearest(ambs), nearest(hosps)
+    trip = plan_trip((amb["latitude"], amb["longitude"]), (lat, lng), (hosp["latitude"], hosp["longitude"]))
+    return amb, hosp, trip
 
 
-def _report_coords(report_row) -> tuple[float, float, bool]:
-    if report_row["latitude"] is not None and report_row["longitude"] is not None:
-        return float(report_row["latitude"]), float(report_row["longitude"]), True
-    return DEFAULT_INCIDENT_LAT, DEFAULT_INCIDENT_LNG, False
+def _dispatch_dict(row) -> dict:
+    d = dict(row)
+    d["route"] = json.loads(d.pop("route_json") or "[]")
+    return d
+
+
+async def _publish(app, report: dict, trip: Optional[dict], dispatch: dict) -> None:
+    ws = app.state.ws_manager
+    await ws.broadcast("report.updated", {**report, "dispatch": trip}, report["id"],
+                       {**public_report(report), "dispatch": trip})
+    await ws.broadcast("dispatch.updated", dispatch)
 
 
 class BookDispatchRequest(BaseModel):
@@ -95,15 +108,21 @@ def list_dispatches(
 ):
     conn = get_connection(request.app.state.db_path)
     try:
-        rows = conn.execute("SELECT * FROM dispatches ORDER BY created_at DESC").fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["route"] = json.loads(d.pop("route_json") or "[]")
-            out.append(d)
-        return {"simulated": True, "dispatches": out}
+        rows = conn.execute("SELECT * FROM dispatches ORDER BY created_at DESC LIMIT 100").fetchall()
+        return {"simulated": True, "dispatches": [_dispatch_dict(r) for r in rows]}
     finally:
         conn.close()
+
+
+@router.get("/map/roads")
+def map_roads():
+    """Main roads of the covered area, drawn when map tiles are unavailable."""
+    if not ROADS_FILE.exists():
+        raise HTTPException(status_code=404, detail="No offline road data installed")
+    return Response(
+        ROADS_FILE.read_bytes(), media_type="application/json",
+        headers={"Content-Encoding": "gzip", "Cache-Control": "max-age=86400"},
+    )
 
 
 @router.get("/dispatch/suggest")
@@ -117,40 +136,14 @@ def suggest_dispatch(
         rep = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
         if rep is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
-        inc_lat, inc_lng, has_gps = _report_coords(rep)
-
-        ambs = conn.execute("SELECT * FROM ambulances WHERE status = 'available'").fetchall()
-        if not ambs:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No simulated ambulances available")
-        nearest_amb = min(ambs, key=lambda a: haversine_km(a["latitude"], a["longitude"], inc_lat, inc_lng))
-
-        hosps = conn.execute("SELECT * FROM hospitals WHERE available_beds > 0").fetchall()
-        if not hosps:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No simulated hospitals with available beds")
-        nearest_hosp = min(hosps, key=lambda h: haversine_km(inc_lat, inc_lng, h["latitude"], h["longitude"]))
-
-        d1 = haversine_km(nearest_amb["latitude"], nearest_amb["longitude"], inc_lat, inc_lng)
-        d2 = haversine_km(inc_lat, inc_lng, nearest_hosp["latitude"], nearest_hosp["longitude"])
-        total_km = round(d1 + d2, 2)
-        eta_min = max(2, round((total_km / 35.0) * 60))
-        route = build_route_points(
-            nearest_amb["latitude"],
-            nearest_amb["longitude"],
-            inc_lat,
-            inc_lng,
-            nearest_hosp["latitude"],
-            nearest_hosp["longitude"],
-        )
+        amb, hosp, trip = _pick_and_plan(conn, rep)
         return {
             "simulated": True,
             "report_id": report_id,
-            "incident_coords": [inc_lat, inc_lng],
-            "used_fallback_coords": not has_gps,
-            "ambulance": dict(nearest_amb),
-            "hospital": dict(nearest_hosp),
-            "distance_km": total_km,
-            "eta_min": eta_min,
-            "route": route,
+            "incident_coords": list(_report_coords(rep)),
+            "ambulance": dict(amb),
+            "hospital": dict(hosp),
+            **trip,
         }
     finally:
         conn.close()
@@ -167,46 +160,29 @@ async def book_dispatch(
         rep = conn.execute("SELECT * FROM reports WHERE id = ?", (body.report_id,)).fetchone()
         if rep is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
-        inc_lat, inc_lng, _ = _report_coords(rep)
-
-        if body.ambulance_id:
-            amb = conn.execute("SELECT * FROM ambulances WHERE id = ?", (body.ambulance_id,)).fetchone()
-            if amb is None or amb["status"] != "available":
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Selected ambulance is not available")
-        else:
-            ambs = conn.execute("SELECT * FROM ambulances WHERE status = 'available'").fetchall()
-            if not ambs:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No simulated ambulances available")
-            amb = min(ambs, key=lambda a: haversine_km(a["latitude"], a["longitude"], inc_lat, inc_lng))
-
-        if body.hospital_id:
-            hosp = conn.execute("SELECT * FROM hospitals WHERE id = ?", (body.hospital_id,)).fetchone()
-            if hosp is None or hosp["available_beds"] <= 0:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Selected hospital has no available beds")
-        else:
-            hosps = conn.execute("SELECT * FROM hospitals WHERE available_beds > 0").fetchall()
-            if not hosps:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No simulated hospitals with available beds")
-            hosp = min(hosps, key=lambda h: haversine_km(inc_lat, inc_lng, h["latitude"], h["longitude"]))
-
-        d1 = haversine_km(amb["latitude"], amb["longitude"], inc_lat, inc_lng)
-        d2 = haversine_km(inc_lat, inc_lng, hosp["latitude"], hosp["longitude"])
-        total_km = round(d1 + d2, 2)
-        eta_min = max(2, round((total_km / 35.0) * 60))
-        route = build_route_points(
-            amb["latitude"], amb["longitude"], inc_lat, inc_lng, hosp["latitude"], hosp["longitude"]
-        )
+        if rep["status"] == "resolved":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This report is already resolved")
+        if conn.execute(
+            "SELECT 1 FROM dispatches WHERE report_id = ? AND status != ?", (body.report_id, FINISHED)
+        ).fetchone():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An ambulance is already on its way to this report")
+        amb, hosp, trip = _pick_and_plan(conn, rep, body.ambulance_id, body.hospital_id)
 
         dispatch_id = f"dsp_{secrets.token_hex(5)}"
         now = utc_now()
         conn.execute(
             """
             INSERT INTO dispatches (
-                id, report_id, ambulance_id, hospital_id, route_json,
-                step_index, distance_km, eta_min, status, created_by, is_simulated, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'en_route', ?, 1, ?, ?)
+                id, report_id, ambulance_id, hospital_id, route_json, step_index, distance_km, eta_min,
+                incident_index, eta_incident_min, route_type,
+                status, created_by, is_simulated, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'en_route', ?, 1, ?, ?)
             """,
-            (dispatch_id, body.report_id, amb["id"], hosp["id"], json.dumps(route), total_km, eta_min, staff["username"], now, now),
+            (
+                dispatch_id, body.report_id, amb["id"], hosp["id"], json.dumps(trip["route"]),
+                trip["distance_km"], trip["eta_min"], trip["incident_index"], trip["eta_incident_min"],
+                trip["route_type"], staff["username"], now, now,
+            ),
         )
         conn.execute(
             "UPDATE ambulances SET status = 'en_route', assigned_report_id = ?, target_hospital_id = ?, updated_at = ? WHERE id = ?",
@@ -232,67 +208,92 @@ async def book_dispatch(
         )
         conn.commit()
         updated_rep = row_to_report_dict(conn.execute("SELECT * FROM reports WHERE id = ?", (body.report_id,)).fetchone())
-        dsp_row = dict(conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone())
-        dsp_row["route"] = json.loads(dsp_row.pop("route_json") or "[]")
+        dsp_row = _dispatch_dict(conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone())
+        trip_info = dispatch_for(conn, body.report_id)
     finally:
         conn.close()
 
-    await request.app.state.ws_manager.broadcast(
-        "report.updated", updated_rep, body.report_id, public_report(updated_rep)
-    )
-    await request.app.state.ws_manager.broadcast("dispatch.updated", dsp_row)
+    await _publish(request.app, updated_rep, trip_info, dsp_row)
     return {"simulated": True, "dispatch": dsp_row, "report": updated_rep}
+
+
+def _advance(conn, dsp, steps: int) -> dict:
+    """Move a simulated ambulance along its route."""
+    route = json.loads(dsp["route_json"])
+    idx = min(len(route) - 1, dsp["step_index"] + steps)
+    lat, lng = route[idx]
+    finished = idx == len(route) - 1
+    if finished:
+        dsp_status = FINISHED
+    elif idx >= dsp["incident_index"]:
+        dsp_status = "transporting"
+    else:
+        dsp_status = "en_route"
+
+    now = utc_now()
+    conn.execute(
+        "UPDATE dispatches SET step_index = ?, status = ?, updated_at = ? WHERE id = ?",
+        (idx, dsp_status, now, dsp["id"]),
+    )
+    if finished:
+        conn.execute(
+            "UPDATE ambulances SET status = 'available', latitude = ?, longitude = ?, assigned_report_id = NULL, target_hospital_id = NULL, updated_at = ? WHERE id = ?",
+            (lat, lng, now, dsp["ambulance_id"]),
+        )
+        # Reaching the hospital does not close the report: a person decides that.
+        conn.execute(
+            "INSERT INTO triage_audit (report_id, actor_id, actor_role, action, details_json, created_at) VALUES (?, 'simulator', 'system', 'ambulance_arrived_hospital', ?, ?)",
+            (dsp["report_id"], json.dumps({"dispatch_id": dsp["id"], "simulated": True}), now),
+        )
+    else:
+        conn.execute(
+            "UPDATE ambulances SET status = ?, latitude = ?, longitude = ?, updated_at = ? WHERE id = ?",
+            (dsp_status, lat, lng, now, dsp["ambulance_id"]),
+        )
+    conn.commit()
+    return {
+        "ambulance": dict(conn.execute("SELECT * FROM ambulances WHERE id = ?", (dsp["ambulance_id"],)).fetchone()),
+        "dispatch": _dispatch_dict(conn.execute("SELECT * FROM dispatches WHERE id = ?", (dsp["id"],)).fetchone()),
+        "report": row_to_report_dict(conn.execute("SELECT * FROM reports WHERE id = ?", (dsp["report_id"],)).fetchone()),
+        "trip": dispatch_for(conn, dsp["report_id"]),
+    }
 
 
 @router.post("/dispatch/{dispatch_id}/step")
 async def step_simulated_ambulance(
     dispatch_id: str,
     request: Request,
+    steps: int = Query(default=1, ge=1, le=10_000),
     staff: dict = Depends(require_roles("responder", "coordinator")),
 ):
+    """Skip the simulation ahead by a number of route points."""
     conn = get_connection(request.app.state.db_path)
     try:
         dsp = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
         if dsp is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dispatch not found")
-
-        route = json.loads(dsp["route_json"] or "[]")
-        next_idx = min(len(route) - 1, dsp["step_index"] + 1)
-        lat, lng = route[next_idx]
-        midpoint = len(route) // 2
-
-        if next_idx >= len(route) - 1:
-            amb_status, dsp_status = "available", "arrived_hospital"
-        elif next_idx >= midpoint:
-            amb_status, dsp_status = "transporting", "transporting"
-        else:
-            amb_status, dsp_status = "en_route", "en_route"
-
-        now = utc_now()
-        conn.execute(
-            "UPDATE dispatches SET step_index = ?, status = ?, updated_at = ? WHERE id = ?",
-            (next_idx, dsp_status, now, dispatch_id),
-        )
-        if amb_status == "available":
-            conn.execute(
-                "UPDATE ambulances SET status = 'available', latitude = ?, longitude = ?, assigned_report_id = NULL, target_hospital_id = NULL, updated_at = ? WHERE id = ?",
-                (lat, lng, now, dsp["ambulance_id"]),
-            )
-            conn.execute(
-                "UPDATE reports SET status = 'resolved', updated_at = ? WHERE id = ?",
-                (now, dsp["report_id"]),
-            )
-        else:
-            conn.execute(
-                "UPDATE ambulances SET status = ?, latitude = ?, longitude = ?, updated_at = ? WHERE id = ?",
-                (amb_status, lat, lng, now, dsp["ambulance_id"]),
-            )
-        conn.commit()
-        updated_amb = dict(conn.execute("SELECT * FROM ambulances WHERE id = ?", (dsp["ambulance_id"],)).fetchone())
-        updated_dsp = dict(conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone())
-        updated_dsp["route"] = json.loads(updated_dsp.pop("route_json") or "[]")
+        if dsp["status"] == FINISHED:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This trip is already finished")
+        moved = _advance(conn, dsp, steps)
     finally:
         conn.close()
 
-    await request.app.state.ws_manager.broadcast("dispatch.updated", updated_dsp)
-    return {"simulated": True, "ambulance": updated_amb, "dispatch": updated_dsp}
+    await _publish(request.app, moved["report"], moved["trip"], moved["dispatch"])
+    return {"simulated": True, "ambulance": moved["ambulance"], "dispatch": moved["dispatch"]}
+
+
+async def simulate_ambulances(app, tick_sec: float) -> None:
+    """Move every active simulated ambulance. A whole trip takes about 24 ticks."""
+    while True:
+        await asyncio.sleep(tick_sec)
+        try:
+            conn = get_connection(app.state.db_path)
+            try:
+                active = conn.execute("SELECT * FROM dispatches WHERE status != ?", (FINISHED,)).fetchall()
+                moves = [_advance(conn, d, max(1, len(json.loads(d["route_json"])) // 24)) for d in active]
+            finally:
+                conn.close()
+            for m in moves:
+                await _publish(app, m["report"], m["trip"], m["dispatch"])
+        except Exception:
+            log.exception("Ambulance simulation step failed")

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from g1resq_ai.safety.rules import check_safety
 
 from ..auth import get_current_user, get_optional_user, is_staff, require_roles
-from ..db import attachments_for, get_connection, public_report, row_to_report_dict, utc_now
+from ..db import attachments_for, dispatch_for, get_connection, public_report, row_to_report_dict, utc_now
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -42,6 +42,8 @@ class TriageOverrideRequest(BaseModel):
     status: Optional[Literal["triaged", "in_progress", "dispatched", "resolved"]] = None
     override_notes: Optional[str] = Field(default=None, max_length=500)
     needs_human_review: Optional[bool] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
 
 
 def _link_attachments(conn, report_id: str, attachment_ids: list[str]) -> None:
@@ -181,9 +183,10 @@ def get_report(
             "SELECT actor_id, actor_role, action, details_json, created_at FROM triage_audit WHERE report_id = ? ORDER BY id ASC",
             (report_id,),
         ).fetchall()
-        data = {**row_to_report_dict(row), "attachments": attachments_for(conn, report_id)}
+        extra = {"attachments": attachments_for(conn, report_id), "dispatch": dispatch_for(conn, report_id)}
         if not is_staff(user):
-            return {**public_report(data), "attachments": data["attachments"]}
+            return {**public_report(row_to_report_dict(row)), **extra}
+        data = {**row_to_report_dict(row), **extra}
         data["audit"] = [
             {
                 "actor_id": a["actor_id"],
@@ -213,6 +216,8 @@ async def override_triage(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
 
         changes = body.model_dump(exclude_none=True)
+        if ("latitude" in changes) != ("longitude" in changes):
+            raise HTTPException(status_code=422, detail="Latitude and longitude must be set together")
         if not changes:
             raise HTTPException(status_code=422, detail="Nothing to change")
 

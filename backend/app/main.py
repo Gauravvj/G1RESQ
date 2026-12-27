@@ -1,6 +1,7 @@
 """FastAPI entry point for G1RESQ backend."""
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .api.auth_routes import router as auth_router
-from .api.dispatch_routes import router as dispatch_router
+from .api.dispatch_routes import router as dispatch_router, simulate_ambulances
 from .api.media_routes import router as media_router
 from .api.report_routes import router as report_router
 from .auth import is_staff, user_from_token
@@ -40,9 +41,15 @@ def create_app(
         app.state.secret_key = resolve_secret_key(settings, resolved_db)
         init_db(resolved_db, demo_users=settings.demo_users)
         ai_worker.start()
+        simulator = None
+        if settings.sim_tick_sec > 0:
+            simulator = asyncio.create_task(simulate_ambulances(app, settings.sim_tick_sec))
         try:
             yield
         finally:
+            if simulator:
+                simulator.cancel()
+                await asyncio.gather(simulator, return_exceptions=True)
             await ai_worker.stop()
 
     app = FastAPI(title="G1RESQ API", version="0.2.0", lifespan=lifespan)

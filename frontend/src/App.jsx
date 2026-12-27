@@ -642,6 +642,17 @@ export default function App() {
                     {r.summary}
                   </div>
                 )}
+                {r.dispatch && (
+                  <div className="notice" style={{ marginTop: "0.35rem" }}>
+                    <strong>{r.dispatch.ambulance}</strong>{" "}
+                    {r.dispatch.status === "en_route"
+                      ? `is on the way, about ${Math.max(1, r.dispatch.eta_min)} min`
+                      : r.dispatch.status === "transporting"
+                      ? "has reached the scene and is going to hospital"
+                      : "has arrived at the hospital"}
+                    {r.dispatch.simulated ? " (SIMULATED, not a real ambulance)" : ""}
+                  </div>
+                )}
                 {r.red_flags && r.red_flags.length > 0 && (
                   <div style={{ marginTop: "0.35rem" }}>
                     {r.red_flags.map((f, idx) => (

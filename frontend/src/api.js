@@ -132,9 +132,15 @@ export async function bookDispatch(payload) {
   return res.json();
 }
 
-export async function stepDispatch(dispatchId) {
+export async function fetchRoads() {
+  const res = await fetch(`${API_BASE}/api/map/roads`);
+  if (!res.ok) await fail(res, "Offline road data unavailable");
+  return res.json();
+}
+
+export async function stepDispatch(dispatchId, steps = 1) {
   const res = await fetch(
-    `${API_BASE}/api/dispatch/${encodeURIComponent(dispatchId)}/step`,
+    `${API_BASE}/api/dispatch/${encodeURIComponent(dispatchId)}/step?steps=${steps}`,
     { method: "POST", headers: authHeaders() }
   );
   if (!res.ok) await fail(res, "Step failed");

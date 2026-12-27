@@ -6,7 +6,10 @@ import {
   fetchAmbulances,
   fetchDispatches,
   fetchHospitals,
+  fetchRoads,
+  isUnreachable,
   listReports,
+  overrideTriage,
   stepDispatch,
   suggestDispatch,
 } from "./api";
@@ -20,6 +23,31 @@ const URGENCY_COLOR = {
 };
 
 const DEFAULT_CENTER = [28.6139, 77.209];
+
+const ROAD_WEIGHT = [4, 3.5, 3, 2, 1.2];
+
+// Report text comes from strangers: never let it become HTML.
+function esc(value) {
+  const el = document.createElement("span");
+  el.textContent = value ?? "";
+  return el.innerHTML;
+}
+
+function tag(html, background, radius) {
+  return L.divIcon({
+    className: "map-tag",
+    iconSize: null,
+    html: `<div style="background:${background};border-radius:${radius}">${html}</div>`,
+  });
+}
+
+function hasLocation(r) {
+  return r?.latitude != null && r?.longitude != null;
+}
+
+function routeLabel(type) {
+  return type === "road" ? "by road" : "straight-line estimate, not a road route";
+}
 
 function haversineKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -46,6 +74,8 @@ export default function LiveMapView({ user, wsStatus }) {
   const [suggestion, setSuggestion] = useState(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [tileOffline, setTileOffline] = useState(!navigator.onLine);
+  const [picking, setPicking] = useState(false);
+  const roadsRef = useRef(null);
 
   const isStaff = user && (user.role === "responder" || user.role === "coordinator");
 
@@ -67,7 +97,7 @@ export default function LiveMapView({ user, wsStatus }) {
         const rData = await listReports();
         setReports(rData);
         if (!selectedReportId && rData.length > 0) {
-          const active = rData.find((r) => r.status !== "resolved") || rData[0];
+          const active = rData.find((r) => r.status !== "resolved" && r.status !== "dispatched") || rData[0];
           setSelectedReportId(active.id);
         }
       }
@@ -81,7 +111,11 @@ export default function LiveMapView({ user, wsStatus }) {
       } catch {
         // ignore cache parse errors
       }
-      setStatusMsg(`Offline cache active (${err.message})`);
+      setStatusMsg(
+        isUnreachable(err)
+          ? "The server cannot be reached. Showing the last saved simulated ambulances and hospitals."
+          : `Error: ${err.message}`
+      );
     }
   }
 
@@ -134,7 +168,7 @@ export default function LiveMapView({ user, wsStatus }) {
       maxZoom: 18,
     });
     tiles.on("tileerror", () => setTileOffline(true));
-    tiles.on("load", () => setTileOffline(false));
+    tiles.on("tileload", () => setTileOffline(false));
     tiles.addTo(map);
     layerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
@@ -145,6 +179,60 @@ export default function LiveMapView({ user, wsStatus }) {
     };
   }, []);
 
+  // Without map tiles, draw the main roads stored on our own server
+  useEffect(() => {
+    if (!tileOffline || roadsRef.current) return;
+    roadsRef.current = "loading";
+    fetchRoads()
+      .then((data) => {
+        if (!mapRef.current) return;
+        const renderer = L.canvas({ pane: "tilePane" });
+        const byClass = data.classes.map(() => []);
+        data.edges.forEach(([, , cls, , flat]) => {
+          const pts = [];
+          for (let i = 0; i < flat.length; i += 2) pts.push([flat[i], flat[i + 1]]);
+          byClass[cls].push(pts);
+        });
+        const group = L.layerGroup();
+        byClass.forEach((lines, cls) =>
+          L.polyline(lines, {
+            renderer, color: cls < 3 ? "#f59e0b" : "#94a3b8", weight: ROAD_WEIGHT[cls], interactive: false,
+          }).addTo(group)
+        );
+        roadsRef.current = group;
+        group.addTo(mapRef.current);
+        mapRef.current.attributionControl.addAttribution("Roads &copy; OpenStreetMap contributors");
+      })
+      .catch(() => {
+        roadsRef.current = null;
+      });
+  }, [tileOffline]);
+
+  // Let staff place a report that arrived without a location
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !picking) return;
+    const onClick = async (e) => {
+      setPicking(false);
+      try {
+        await overrideTriage(selectedReportId, {
+          latitude: Number(e.latlng.lat.toFixed(6)),
+          longitude: Number(e.latlng.lng.toFixed(6)),
+        });
+        setStatusMsg("Location saved.");
+        await refreshAll();
+      } catch (err) {
+        setStatusMsg(`Error: ${err.message}`);
+      }
+    };
+    map.getContainer().style.cursor = "crosshair";
+    map.on("click", onClick);
+    return () => {
+      map.getContainer().style.cursor = "";
+      map.off("click", onClick);
+    };
+  }, [picking, selectedReportId]);
+
   // Re-draw markers and routes whenever data changes
   useEffect(() => {
     const group = layerRef.current;
@@ -153,13 +241,10 @@ export default function LiveMapView({ user, wsStatus }) {
 
     // 1. Hospitals (SIMULATED)
     hospitals.forEach((h) => {
-      const icon = L.divIcon({
-        className: "sim-marker-hosp",
-        html: `<div style="background:#0f766e;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:700;white-space:nowrap;border:1px solid #fff;">H ${h.available_beds} beds</div>`,
-      });
+      const icon = tag(`H ${Number(h.available_beds)} beds`, "#0f766e", "4px");
       L.marker([h.latitude, h.longitude], { icon })
         .bindPopup(
-          `<strong>${h.name}</strong><br/><em>SIMULATED DATA</em><br/>Beds: ${h.available_beds}/${h.total_beds} (ICU: ${h.icu_available})<br/>${h.trauma_level}`
+          `<strong>${esc(h.name)}</strong><br/><em>SIMULATED DATA</em><br/>Beds: ${h.available_beds}/${h.total_beds} (ICU: ${h.icu_available})<br/>${esc(h.trauma_level)}`
         )
         .addTo(group);
     });
@@ -167,31 +252,25 @@ export default function LiveMapView({ user, wsStatus }) {
     // 2. Ambulances (SIMULATED)
     ambulances.forEach((a) => {
       const bg = a.status === "available" ? "#0284c7" : "#7c3aed";
-      const icon = L.divIcon({
-        className: "sim-marker-amb",
-        html: `<div style="background:${bg};color:#fff;padding:2px 6px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;border:2px solid #fff;">${a.callsign}</div>`,
-      });
+      const icon = tag(esc(a.callsign), bg, "999px");
       L.marker([a.latitude, a.longitude], { icon })
         .bindPopup(
-          `<strong>${a.callsign}</strong><br/><em>SIMULATED TELEMETRY</em><br/>Status: ${a.status}`
+          `<strong>${esc(a.callsign)}</strong><br/><em>SIMULATED TELEMETRY</em><br/>Status: ${esc(a.status)}`
         )
         .addTo(group);
     });
 
     // 3. Incidents
-    reports.forEach((r) => {
-      const lat = r.latitude ?? DEFAULT_CENTER[0];
-      const lng = r.longitude ?? DEFAULT_CENTER[1];
-      const color = URGENCY_COLOR[r.urgency] || "#64748b";
-      L.circleMarker([lat, lng], {
+    reports.filter(hasLocation).filter((r) => r.status !== "resolved").forEach((r) => {
+      L.circleMarker([r.latitude, r.longitude], {
         radius: 9,
         color: "#ffffff",
         weight: 2,
-        fillColor: color,
+        fillColor: URGENCY_COLOR[r.urgency] || "#64748b",
         fillOpacity: 0.9,
       })
         .bindPopup(
-          `<strong>${r.id}</strong> (${r.urgency || "pending"})<br/>${r.text.slice(0, 90)}<br/>Status: ${r.status}${r.latitude == null ? "<br/><em>Approx. default pin (no GPS)</em>" : ""}`
+          `<strong>${esc(r.id)}</strong> (${esc(r.urgency || "pending")})<br/>${esc(r.text.slice(0, 90))}<br/>Status: ${esc(r.status)}`
         )
         .addTo(group);
     });
@@ -222,16 +301,21 @@ export default function LiveMapView({ user, wsStatus }) {
       const res = await suggestDispatch(selectedReportId);
       setSuggestion(res);
       setStatusMsg(
-        `Suggested: ${res.ambulance.callsign} → ${res.hospital.name} (${res.distance_km} km, ~${res.eta_min} min)`
+        `Suggested: ${res.ambulance.callsign} → ${res.hospital.name} (${res.distance_km} km ${routeLabel(res.route_type)}, at the scene in ~${res.eta_incident_min} min, hospital ~${res.eta_min} min)`
       );
+      mapRef.current?.fitBounds(L.latLngBounds(res.route), { padding: [40, 40] });
     } catch (err) {
+      if (!isUnreachable(err)) {
+        setStatusMsg(`Error: ${err.message}`);
+        return;
+      }
       // Offline client-side straight-line fallback using cached simulated resources
       const rep = reports.find((r) => r.id === selectedReportId);
       const availAmb = ambulances.filter((a) => a.status === "available");
       const availHosp = hospitals.filter((h) => h.available_beds > 0);
-      if (rep && availAmb.length && availHosp.length) {
-        const iLat = rep.latitude ?? DEFAULT_CENTER[0];
-        const iLng = rep.longitude ?? DEFAULT_CENTER[1];
+      if (hasLocation(rep) && availAmb.length && availHosp.length) {
+        const iLat = rep.latitude;
+        const iLng = rep.longitude;
         const nearAmb = availAmb.reduce((best, a) =>
           haversineKm(a.latitude, a.longitude, iLat, iLng) <
           haversineKm(best.latitude, best.longitude, iLat, iLng)
@@ -250,7 +334,7 @@ export default function LiveMapView({ user, wsStatus }) {
             haversineKm(iLat, iLng, nearHosp.latitude, nearHosp.longitude)
           ).toFixed(2)
         );
-        const eta = Math.max(2, Math.round((km / 35) * 60));
+        const eta = Math.max(2, Math.round((km / 25) * 60));
         setSuggestion({
           simulated: true,
           ambulance: nearAmb,
@@ -283,7 +367,7 @@ export default function LiveMapView({ user, wsStatus }) {
       });
       setSuggestion(null);
       setStatusMsg(
-        `Booked ${res.dispatch.ambulance_id} (SIMULATED) for ${selectedReportId} · ETA ~${res.dispatch.eta_min} min`
+        `Booked ${res.dispatch.ambulance_id} (SIMULATED) for ${selectedReportId} · at the scene in ~${res.dispatch.eta_incident_min} min (${routeLabel(res.dispatch.route_type)})`
       );
       await refreshAll();
     } catch (err) {
@@ -291,9 +375,9 @@ export default function LiveMapView({ user, wsStatus }) {
     }
   }
 
-  async function handleStep(dispatchId) {
+  async function handleStep(d) {
     try {
-      const res = await stepDispatch(dispatchId);
+      const res = await stepDispatch(d.id, Math.ceil(d.route.length / 10));
       setStatusMsg(
         `${res.ambulance.callsign} moved to (${res.ambulance.latitude}, ${res.ambulance.longitude}) · ${res.dispatch.status}`
       );
@@ -303,6 +387,11 @@ export default function LiveMapView({ user, wsStatus }) {
     }
   }
 
+  const selected = reports.find((r) => r.id === selectedReportId);
+  const canBook =
+    hasLocation(selected) &&
+    selected.status !== "resolved" &&
+    !dispatches.some((d) => d.report_id === selectedReportId && d.status !== "arrived_hospital");
   const activeDispatches = dispatches.filter((d) => d.status !== "arrived_hospital");
 
   return (
@@ -315,7 +404,7 @@ export default function LiveMapView({ user, wsStatus }) {
 
       {tileOffline && (
         <div className="notice" style={{ marginBottom: "0.85rem" }}>
-          Map tiles unavailable offline — pins, simulated units, and routes remain visible on the local canvas.
+          Map tiles are unavailable. Showing main roads stored on this system (central Delhi only).
         </div>
       )}
 
@@ -354,18 +443,28 @@ export default function LiveMapView({ user, wsStatus }) {
                 <button
                   className="btn btn-secondary btn-sm"
                   onClick={handleSuggest}
-                  disabled={!selectedReportId}
+                  disabled={!canBook}
                 >
                   Suggest Route
                 </button>
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={handleBook}
-                  disabled={!selectedReportId}
+                  disabled={!canBook}
                 >
                   Book Ambulance (Simulated)
                 </button>
               </div>
+
+              {selected && !hasLocation(selected) && (
+                <div className="error">
+                  This report has no location{selected.location_text ? ` (citizen wrote: "${selected.location_text}")` : ""}.
+                  Set it before booking.{" "}
+                  <button className="btn btn-secondary btn-sm" onClick={() => setPicking(true)}>
+                    {picking ? "Click the place on the map" : "Set location on map"}
+                  </button>
+                </div>
+              )}
 
               {statusMsg && (
                 <div className="meta" style={{ marginTop: "0.6rem", color: "#0f172a" }}>
@@ -385,14 +484,14 @@ export default function LiveMapView({ user, wsStatus }) {
                         <span className="pill-override">SIMULATED · {d.status}</span>
                       </div>
                       <div className="meta">
-                        Report: {d.report_id} → {d.hospital_id} ({d.distance_km} km, ~{d.eta_min} min)
+                        Report: {d.report_id} → {d.hospital_id} ({d.distance_km} km, {routeLabel(d.route_type)}, ~{d.eta_min} min total)
                       </div>
                       <button
                         className="btn btn-secondary btn-sm"
                         style={{ marginTop: "0.4rem" }}
-                        onClick={() => handleStep(d.id)}
+                        onClick={() => handleStep(d)}
                       >
-                        Step Ambulance Tracking
+                        Skip ahead (simulation)
                       </button>
                     </div>
                   ))}
